@@ -1015,6 +1015,33 @@ New dictionary:
     <string name="voice_translate_error_network">Network error. Check internet connection.</string>
     <string name="voice_translate_error_generic">Recognition error (%1$d).</string>
     <string name="voice_translate_error_translation">Translation failed. Please retry.</string>
+    <string name="voice_translate_status_processing">Processing…</string>
+
+    <!-- Telegram TinyASR on-device speech-to-text strings -->
+    <string name="settings_category_voice_input">Voice input</string>
+    <string name="voice_engine_title">Speech recognition engine</string>
+    <string name="voice_engine_tinyasr">TinyASR (On-device, offline)</string>
+    <string name="voice_engine_google">Google Speech Recognition</string>
+    <string name="tinyasr_model_title">TinyASR Bengali model</string>
+    <string name="tinyasr_model_summary_missing">Not downloaded (~36.7 MB) — Tap to download for offline voice typing</string>
+    <string name="tinyasr_model_summary_installed">Installed (%s) — Ready for offline Bengali voice input</string>
+    <string name="tinyasr_model_summary_unavailable">Native TinyASR library not bundled in this build</string>
+    <string name="tinyasr_download_dialog_title">Download TinyASR Model</string>
+    <string name="tinyasr_download_dialog_msg">Download Telegram\'s TinyASR Bengali on-device speech model (~36.7 MB) once for fast, private, offline voice typing.</string>
+    <string name="tinyasr_download_button">Download</string>
+    <string name="tinyasr_use_google_button">Use Google STT</string>
+    <string name="tinyasr_delete_dialog_title">Remove TinyASR Model?</string>
+    <string name="tinyasr_delete_dialog_msg">This will delete the downloaded offline Bengali speech model (%s) from device storage.</string>
+    <string name="tinyasr_delete_button">Remove</string>
+    <string name="tinyasr_downloading_status">Downloading %1$s… %2$d%%</string>
+    <string name="tinyasr_download_complete">TinyASR Bengali model ready!</string>
+    <string name="tinyasr_download_failed">Model download failed: %s</string>
+    <string name="tinyasr_status_loading">Loading TinyASR model…</string>
+    <string name="tinyasr_model_missing">TinyASR model missing. Tap mic to download.</string>
+    <string name="tinyasr_error_unavailable">TinyASR not available in this build.</string>
+    <string name="tinyasr_error_init">TinyASR error: %s</string>
+    <string name="tinyasr_error_corrupt">Model file was invalid and removed. Tap mic to re-download.</string>
+    <string name="tinyasr_error_mic">Unable to access microphone.</string>
 
     <!-- In-app update strings -->
     <string name="check_for_updates">Check for Updates</string>

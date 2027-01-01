@@ -99,6 +99,26 @@ include $(BUILD_SHARED_LIBRARY)
 #################### Clean up the tmp vars
 include $(LOCAL_PATH)/CleanupNativeFileList.mk
 
+#################### Optional Telegram TinyASR on-device speech recognition
+# Built automatically on CI (and locally via scripts/build-tinyasr-android.sh)
+TINYASR_STATIC_LIB := $(LOCAL_PATH)/tinyasr/libs/$(TARGET_ARCH_ABI)/libtinyasr.a
+ifneq ($(wildcard $(TINYASR_STATIC_LIB)),)
+include $(CLEAR_VARS)
+LOCAL_MODULE := tinyasr_prebuilt
+LOCAL_SRC_FILES := tinyasr/libs/$(TARGET_ARCH_ABI)/libtinyasr.a
+include $(PREBUILT_STATIC_LIBRARY)
+
+include $(CLEAR_VARS)
+LOCAL_MODULE := tinyasr_jni
+LOCAL_SRC_FILES := tinyasr/tinyasr_jni.c
+LOCAL_C_INCLUDES := $(LOCAL_PATH)/tinyasr/include
+LOCAL_CFLAGS := -std=c11 -O2 -Wall -Wextra
+LOCAL_STATIC_LIBRARIES := tinyasr_prebuilt
+LOCAL_LDLIBS := -llog -lm -ldl
+LOCAL_LDFLAGS := -Wl,--build-id=none -Wl,--gc-sections -Wl,--exclude-libs,ALL -Wl,-z,max-page-size=16384
+include $(BUILD_SHARED_LIBRARY)
+endif
+
 #################### Unit test on host environment
 #include $(LOCAL_PATH)/HostUnitTests.mk
 

@@ -1,11 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package helium314.keyboard.settings.screens
 
+import android.app.AlertDialog
 import android.content.Context
 import android.media.AudioManager
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.TextView
+import android.widget.Toast
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.tooling.preview.Preview
@@ -16,13 +26,19 @@ import helium314.keyboard.latin.R
 import helium314.keyboard.latin.database.ClipboardDao
 import helium314.keyboard.latin.settings.Defaults
 import helium314.keyboard.latin.settings.Settings
+import helium314.keyboard.latin.update.AppUpdateManager
 import helium314.keyboard.latin.utils.Log
 import helium314.keyboard.latin.utils.SubtypeSettings
 import helium314.keyboard.latin.utils.getActivity
 import helium314.keyboard.latin.utils.locale
 import helium314.keyboard.latin.utils.prefs
+import helium314.keyboard.latin.voice.VoiceTranslateManager
+import helium314.keyboard.latin.voice.tinyasr.TinyAsrModelManager
+import helium314.keyboard.latin.voice.tinyasr.TinyAsrNative
 import helium314.keyboard.settings.preferences.ListPreference
+import helium314.keyboard.settings.preferences.Preference
 import helium314.keyboard.settings.Setting
+import helium314.keyboard.settings.SettingsWithoutKey
 import helium314.keyboard.settings.preferences.ReorderSwitchPreference
 import helium314.keyboard.settings.SearchSettingsScreen
 import helium314.keyboard.settings.SettingsActivity
@@ -32,6 +48,9 @@ import helium314.keyboard.latin.utils.Theme
 import helium314.keyboard.settings.initPreview
 import helium314.keyboard.settings.preferences.SwitchPreferenceWithEmojiDictWarning
 import helium314.keyboard.latin.utils.previewDark
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 
 @Composable
 fun PreferencesScreen(
@@ -83,6 +102,9 @@ fun PreferencesScreen(
         if (clipboardHistoryEnabled) Settings.PREF_CLIPBOARD_USE_FILES else null,
         if (clipboardHistoryEnabled && prefs.getBoolean(Settings.PREF_CLIPBOARD_USE_FILES, Defaults.PREF_CLIPBOARD_USE_FILES))
             Settings.PREF_CLIPBOARD_FILES_SIZE_LIMIT else null,
+        R.string.settings_category_voice_input,
+        Settings.PREF_VOICE_ENGINE,
+        SettingsWithoutKey.TINYASR_MODEL,
     )
     SearchSettingsScreen(
         onClickBack = onClickBack,
@@ -234,6 +256,116 @@ fun createPreferencesSettings(context: Context) = listOf(
             },
             range = -0.01f..1f,
             onValueChanged = { it?.let { audioManager.playSoundEffect(AudioManager.FX_KEYPRESS_STANDARD, it) } }
+        )
+    },
+    Setting(context, Settings.PREF_VOICE_ENGINE, R.string.voice_engine_title) {
+        ListPreference(
+            it,
+            listOf(
+                stringResource(R.string.voice_engine_tinyasr) to VoiceTranslateManager.ENGINE_TINYASR,
+                stringResource(R.string.voice_engine_google) to VoiceTranslateManager.ENGINE_GOOGLE
+            ),
+            Defaults.PREF_VOICE_ENGINE
+        )
+    },
+    Setting(context, SettingsWithoutKey.TINYASR_MODEL, R.string.tinyasr_model_title) { setting ->
+        val ctx = LocalContext.current
+        val scope = rememberCoroutineScope()
+        var refreshTick by remember { mutableIntStateOf(0) }
+        val isReady = remember(refreshTick) { TinyAsrModelManager.isModelReady(ctx) }
+        val installedBytes = remember(refreshTick) { TinyAsrModelManager.getTotalInstalledSizeBytes(ctx) }
+        val description = when {
+            !TinyAsrNative.isLibraryLoaded -> stringResource(R.string.tinyasr_model_summary_unavailable)
+            isReady -> stringResource(R.string.tinyasr_model_summary_installed, AppUpdateManager.formatFileSize(installedBytes))
+            else -> stringResource(R.string.tinyasr_model_summary_missing)
+        }
+        Preference(
+            name = setting.title,
+            description = description,
+            onClick = {
+                val activity = ctx.getActivity() ?: return@Preference
+                if (!TinyAsrNative.isLibraryLoaded) {
+                    Toast.makeText(ctx, R.string.tinyasr_model_summary_unavailable, Toast.LENGTH_SHORT).show()
+                    return@Preference
+                }
+                if (isReady) {
+                    val sizeText = AppUpdateManager.formatFileSize(installedBytes)
+                    AlertDialog.Builder(activity)
+                        .setTitle(R.string.tinyasr_delete_dialog_title)
+                        .setMessage(activity.getString(R.string.tinyasr_delete_dialog_msg, sizeText))
+                        .setPositiveButton(R.string.tinyasr_delete_button) { _, _ ->
+                            TinyAsrModelManager.deleteModels(ctx)
+                            refreshTick++
+                        }
+                        .setNegativeButton(android.R.string.cancel, null)
+                        .show()
+                } else {
+                    val pad = (20 * activity.resources.displayMetrics.density).toInt()
+                    val container = LinearLayout(activity).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPadding(pad, pad, pad, pad)
+                    }
+                    val statusText = TextView(activity).apply {
+                        text = activity.getString(R.string.tinyasr_downloading_status, "TinyASR", 0)
+                        textSize = 14f
+                        setPadding(0, 0, 0, (8 * activity.resources.displayMetrics.density).toInt())
+                    }
+                    val progressBar = ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal).apply {
+                        isIndeterminate = false
+                        max = 100
+                        progress = 0
+                    }
+                    val sizeText = TextView(activity).apply {
+                        text = ""
+                        textSize = 12f
+                        setPadding(0, (6 * activity.resources.displayMetrics.density).toInt(), 0, 0)
+                    }
+                    container.addView(statusText)
+                    container.addView(progressBar)
+                    container.addView(sizeText)
+
+                    var downloadJob: Job? = null
+                    val dialog = AlertDialog.Builder(activity)
+                        .setTitle(R.string.tinyasr_download_dialog_title)
+                        .setView(container)
+                        .setCancelable(false)
+                        .setNegativeButton(android.R.string.cancel) { d, _ ->
+                            downloadJob?.cancel()
+                            d.dismiss()
+                        }
+                        .create()
+                    dialog.show()
+
+                    downloadJob = scope.launch {
+                        val result = TinyAsrModelManager.downloadModels(activity) { progress ->
+                            if (!activity.isFinishing && !activity.isDestroyed) {
+                                progressBar.progress = progress.percent
+                                statusText.text = activity.getString(
+                                    R.string.tinyasr_downloading_status,
+                                    progress.stageLabel,
+                                    progress.percent
+                                )
+                                sizeText.text = "${AppUpdateManager.formatFileSize(progress.bytesRead)} / ${AppUpdateManager.formatFileSize(progress.totalBytes)}"
+                            }
+                        }
+                        if (!activity.isFinishing && !activity.isDestroyed) {
+                            try { dialog.dismiss() } catch (_: Exception) {}
+                        }
+                        result.onSuccess {
+                            refreshTick++
+                            Toast.makeText(activity, R.string.tinyasr_download_complete, Toast.LENGTH_SHORT).show()
+                        }.onFailure { err ->
+                            if (err !is CancellationException && !activity.isFinishing && !activity.isDestroyed) {
+                                AlertDialog.Builder(activity)
+                                    .setTitle(R.string.tinyasr_download_dialog_title)
+                                    .setMessage(activity.getString(R.string.tinyasr_download_failed, err.localizedMessage ?: "Unknown error"))
+                                    .setPositiveButton(android.R.string.ok, null)
+                                    .show()
+                            }
+                        }
+                    }
+                }
+            }
         )
     },
 )

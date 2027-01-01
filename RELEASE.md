@@ -221,86 +221,45 @@ apksigner verify --verbose DASMO_Keyboard_4.3-release.apk
 
 ## 5. GitHub Releases & CI/CD Workflows
 
-### 5.1 Existing Debug Build Workflow
-DASMO Keyboard includes [.github/workflows/build-debug-apk.yml](file:///c:/CODING/coading/DASMO%20CLIENTS/DASMO%20KEYBOARD/KEYBOARD%20OF%20DASMO/.github/workflows/build-debug-apk.yml) for automated debug artifacts:
-* Triggered manually via `workflow_dispatch`.
-* Spins up `ubuntu-latest`, provisions JDK 17, and runs `./gradlew assembleDebug`.
-* Archives and uploads the `DASMO-Keyboard-debug` artifact.
+### 5.1 Live CI/CD Workflows (`.github/workflows/`)
+DASMO Keyboard includes three automated GitHub Actions workflows:
+
+* **[ci.yml](file:///.github/workflows/ci.yml)**: Runs automatically on every push to `main` and every pull request. Validates all XML resources, compiles Kotlin/Java, and runs `VoiceTranslateTest`, `AppUpdateTest`, and `TinyAsrTest`.
+* **[release.yml](file:///.github/workflows/release.yml)**: End-to-end automated release pipeline triggered on any `v*` tag push (or manual `workflow_dispatch`).
+  1. Installs Android NDK `28.2.13676358`, Rust Android targets, and `cargo-ndk`.
+  2. Builds Telegram's **TinyASR** static libraries (`libtinyasr.a`) for `arm64-v8a`, `armeabi-v7a`, `x86`, and `x86_64` via `scripts/build-tinyasr-android.sh` (cached by pinned commit SHA).
+  3. Runs unit tests.
+  4. Signs with persistent keystores if GitHub Secrets (`DEBUG_KEYSTORE_BASE64`, `RELEASE_KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD`) are configured.
+  5. Builds `assembleDebug` (and `assembleRelease` when `RELEASE_KEYSTORE_BASE64` is set).
+  6. Verifies `lib/<abi>/libtinyasr_jni.so` is packaged inside the APK for all 4 ABIs and generates `SHA256SUMS.txt`.
+  7. Publishes the APK(s) and checksums directly to **GitHub Releases** as `Latest`, making updates immediately available inside **Settings → About → Check for Updates**.
+* **[build-debug-apk.yml](file:///.github/workflows/build-debug-apk.yml)**: Manual debug artifact build (`workflow_dispatch`) including TinyASR native libraries.
 
 ### 5.2 Release Tagging Workflow
-When preparing an official public release:
+To ship a new release to all users automatically:
 
-1. **Update Version**:
-   * Bump `versionCode` and `versionName` in [app/build.gradle.kts](file:///c:/CODING/coading/DASMO%20CLIENTS/DASMO%20KEYBOARD/KEYBOARD%20OF%20DASMO/app/build.gradle.kts).
-   * Add a changelog entry in `fastlane/metadata/android/<locale>/changelogs/<versionCode>.txt`.
-2. **Commit and Tag**:
+1. **Bump Version** in [app/build.gradle.kts](file:///app/build.gradle.kts) (`versionCode` and `versionName`).
+2. **Commit, Tag, and Push**:
    ```bash
-   git checkout main
-   git pull origin main
-   git commit -am "chore(release): prepare v4.3.0 release"
-   git tag -a v4.3.0 -m "Release DASMO Keyboard v4.3.0"
+   git add -A
+   git commit -m "chore(release): prepare v4.4.0 release"
+   git tag -a v4.4.0 -m "Release DASMO Keyboard v4.4.0"
    git push origin main
-   git push origin v4.3.0
+   git push origin v4.4.0
    ```
+3. **Done**: GitHub Actions automatically compiles TinyASR + the APK and publishes it to GitHub Releases. Users receive it directly inside the app via **Settings → About → Check for Updates**.
 
-### 5.3 Automated Release CI Workflow (`.github/workflows/release-apk.yml`)
-Add an automated release workflow that triggers when a tag `v*` is pushed:
+### 5.3 Persistent Signing Secrets (Recommended for Seamless In-App Updates)
+Configure these under **GitHub Repo → Settings → Secrets and variables → Actions**:
 
-```yaml
-name: Build & Publish Release
-
-on:
-  push:
-    tags:
-      - 'v*'
-
-jobs:
-  build-release:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
-        with:
-          java-version: '17'
-          distribution: 'temurin'
-      - uses: gradle/actions/setup-gradle@v3
-
-      - name: Decode Release Keystore
-        if: env.RELEASE_KEYSTORE_BASE64 != ''
-        env:
-          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
-        run: |
-          echo "$RELEASE_KEYSTORE_BASE64" | base64 --decode > /tmp/release.keystore
-
-      - name: Assemble Release APKs
-        env:
-          KEYSTORE_FILE: /tmp/release.keystore
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: |
-          chmod +x gradlew
-          ./gradlew assembleRelease assembleNouserlib
-
-      - name: Generate Checksums
-        run: |
-          cd app/build/outputs/apk/release/
-          sha256sum DASMO_Keyboard_*-release.apk > SHA256SUMS.txt
-          cd ../nouserlib/
-          sha256sum DASMO_Keyboard_*-nouserlib.apk >> ../release/SHA256SUMS.txt
-
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            app/build/outputs/apk/release/DASMO_Keyboard_*-release.apk
-            app/build/outputs/apk/nouserlib/DASMO_Keyboard_*-nouserlib.apk
-            app/build/outputs/apk/release/SHA256SUMS.txt
-          draft: false
-          prerelease: false
-          generate_release_notes: true
-```
+| Secret | Purpose |
+|---|---|
+| `DEBUG_KEYSTORE_BASE64` | Base64-encoded persistent debug keystore so every debug APK update installs in-place with zero signature conflict. |
+| `DEBUG_KEYSTORE_PASSWORD` | Optional (defaults to `android`). |
+| `DEBUG_KEY_ALIAS` | Optional (defaults to `androiddebugkey`). |
+| `DEBUG_KEY_PASSWORD` | Optional (defaults to `android`). |
+| `RELEASE_KEYSTORE_BASE64` | Base64-encoded release keystore to also build and publish signed `*-release.apk`. |
+| `KEYSTORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD` | Credentials for the release keystore. |
 
 ### 5.4 Release Notes Template
 When authoring the GitHub Release:

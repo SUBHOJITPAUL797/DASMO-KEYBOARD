@@ -15,11 +15,17 @@ import androidx.core.content.ContextCompat
 import helium314.keyboard.latin.AudioAndHapticFeedbackManager
 import helium314.keyboard.latin.LatinIME
 import helium314.keyboard.latin.R
+import helium314.keyboard.latin.settings.Defaults
+import helium314.keyboard.latin.settings.Settings
 import helium314.keyboard.latin.utils.Log
 import helium314.keyboard.latin.utils.getPlatformDialogThemeContext
 import helium314.keyboard.latin.utils.prefs
+import helium314.keyboard.latin.voice.tinyasr.TinyAsrModelManager
+import helium314.keyboard.latin.voice.tinyasr.TinyAsrNative
+import helium314.keyboard.latin.voice.tinyasr.TinyAsrSpeechRecognizer
 import helium314.keyboard.event.HapticEvent
 import helium314.keyboard.keyboard.internal.keyboard_parser.floris.KeyCode
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -49,7 +55,19 @@ class VoiceTranslateManager(private val latinIME: LatinIME) : SpeechRecognitionM
 
     private var barView: VoiceTranslateBarView? = null
     private var speechRecognizer: SpeechRecognitionManager? = null
+    private var tinyAsrRecognizer: TinyAsrSpeechRecognizer? = null
+    private var activeDownloadJob: Job? = null
+    private var activeDownloadDialog: AlertDialog? = null
     private var debounceJob: Job? = null
+
+    private fun shouldUseTinyAsr(): Boolean {
+        val selected = prefs.getString(Settings.PREF_VOICE_ENGINE, Defaults.PREF_VOICE_ENGINE)
+        return selected != ENGINE_GOOGLE && TinyAsrNative.isLibraryLoaded
+    }
+
+    private fun isCurrentlyListening(): Boolean {
+        return (tinyAsrRecognizer?.isListening == true) || (speechRecognizer?.isListening == true)
+    }
 
     val wordCache = HashMap<String, String>()
 
@@ -127,6 +145,12 @@ class VoiceTranslateManager(private val latinIME: LatinIME) : SpeechRecognitionM
         isActive = false
         cancelResetStatusTimer()
         debounceJob?.cancel()
+        activeDownloadJob?.cancel()
+        activeDownloadJob = null
+        try { activeDownloadDialog?.dismiss() } catch (_: Exception) {}
+        activeDownloadDialog = null
+        tinyAsrRecognizer?.cancel()
+        tinyAsrRecognizer?.releaseModel()
         speechRecognizer?.stopListening()
         barView?.setListeningState(false)
         barView?.setTranslateButtonVisible(false)
@@ -176,9 +200,18 @@ class VoiceTranslateManager(private val latinIME: LatinIME) : SpeechRecognitionM
     }
 
     private fun toggleMic() {
-        if (speechRecognizer?.isListening == true) {
+        if (tinyAsrRecognizer?.isListening == true) {
+            // Stop capture and run final second-pass decode; onFinalResult will commit & update status
+            tinyAsrRecognizer?.stopListening()
+            barView?.setListeningState(false)
+            barView?.setStatusText(context.getString(R.string.voice_translate_status_processing))
+        } else if (speechRecognizer?.isListening == true) {
             speechRecognizer?.stopListening()
             barView?.setListeningState(false)
+            barView?.setStatusText(context.getString(R.string.voice_translate_status_tap_mic))
+        } else if (activeDownloadJob?.isActive == true) {
+            activeDownloadJob?.cancel()
+            activeDownloadJob = null
             barView?.setStatusText(context.getString(R.string.voice_translate_status_tap_mic))
         } else {
             if (hasRecordAudioPermission()) {
@@ -189,15 +222,98 @@ class VoiceTranslateManager(private val latinIME: LatinIME) : SpeechRecognitionM
         }
     }
 
-    private fun startListening() {
+    private fun startListening(forceGoogleFallback: Boolean = false) {
         cancelResetStatusTimer()
         debounceJob?.cancel()
+
+        if (!forceGoogleFallback && shouldUseTinyAsr()) {
+            if (!TinyAsrModelManager.isModelReady(context)) {
+                promptTinyAsrModelDownload()
+                return
+            }
+            speechRecognizer?.stopListening()
+            val recognizer = tinyAsrRecognizer ?: TinyAsrSpeechRecognizer(context, this).also {
+                tinyAsrRecognizer = it
+            }
+            barView?.setListeningState(true)
+            barView?.setStatusText(context.getString(R.string.voice_translate_status_listening))
+            // TinyASR model pack `bn.tzf` always recognizes Bengali speech (1 language per session)
+            recognizer.startListening("bn")
+            return
+        }
+
+        tinyAsrRecognizer?.cancel()
         if (speechRecognizer == null) {
             speechRecognizer = SpeechRecognitionManager(context, this)
         }
         barView?.setListeningState(true)
         barView?.setStatusText(context.getString(R.string.voice_translate_status_listening))
         speechRecognizer?.startListening(currentPair.sourceCode)
+    }
+
+    private fun promptTinyAsrModelDownload() {
+        val windowToken = latinIME.window?.window?.attributes?.token
+            ?: latinIME.suggestionStripView?.windowToken
+        if (windowToken == null) {
+            startTinyAsrDownload()
+            return
+        }
+        try { activeDownloadDialog?.dismiss() } catch (_: Exception) {}
+        val dialog = AlertDialog.Builder(getPlatformDialogThemeContext(latinIME))
+            .setTitle(R.string.tinyasr_download_dialog_title)
+            .setMessage(R.string.tinyasr_download_dialog_msg)
+            .setPositiveButton(R.string.tinyasr_download_button) { di, _ ->
+                di.dismiss()
+                startTinyAsrDownload()
+            }
+            .setNeutralButton(R.string.tinyasr_use_google_button) { di, _ ->
+                di.dismiss()
+                startListening(forceGoogleFallback = true)
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .create()
+
+        val window = dialog.window
+        val layoutParams = window?.attributes
+        layoutParams?.token = windowToken
+        layoutParams?.type = WindowManager.LayoutParams.TYPE_APPLICATION_ATTACHED_DIALOG
+        window?.attributes = layoutParams
+        window?.addFlags(WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM)
+        activeDownloadDialog = dialog
+        dialog.show()
+    }
+
+    private fun startTinyAsrDownload() {
+        if (activeDownloadJob?.isActive == true) return
+        barView?.setListeningState(false)
+        barView?.setStatusText(context.getString(R.string.tinyasr_downloading_status, "TinyASR", 0))
+
+        activeDownloadJob = scope.launch {
+            val result = TinyAsrModelManager.downloadModels(context) { progress ->
+                if (isActive) {
+                    barView?.setStatusText(
+                        context.getString(R.string.tinyasr_downloading_status, progress.stageLabel, progress.percent)
+                    )
+                }
+            }
+            activeDownloadJob = null
+            if (!isActive) return@launch
+
+            result.onSuccess {
+                barView?.setStatusText(context.getString(R.string.tinyasr_download_complete))
+                if (hasRecordAudioPermission()) {
+                    startListening()
+                }
+            }.onFailure { err ->
+                if (err !is CancellationException) {
+                    Log.e(TAG, "Inline TinyASR model download failed", err)
+                    barView?.setStatusText(
+                        context.getString(R.string.tinyasr_download_failed, err.localizedMessage ?: "network error")
+                    )
+                    scheduleResetStatus(3500)
+                }
+            }
+        }
     }
 
     private fun requestMicrophonePermission() {
@@ -225,7 +341,7 @@ class VoiceTranslateManager(private val latinIME: LatinIME) : SpeechRecognitionM
 
     fun onEditorTextChanged() {
         if (!isActive) return
-        if (speechRecognizer?.isListening == true) return
+        if (isCurrentlyListening()) return
 
         debounceJob?.cancel()
         val ic = latinIME.currentInputConnection ?: return
@@ -235,7 +351,7 @@ class VoiceTranslateManager(private val latinIME: LatinIME) : SpeechRecognitionM
             barView?.setTranslateButtonVisible(false)
             cachedSourceText = ""
             cachedTranslatedText = ""
-            if (speechRecognizer?.isListening != true) {
+            if (!isCurrentlyListening() && activeDownloadJob?.isActive != true) {
                 barView?.setStatusText(context.getString(R.string.voice_translate_status_tap_mic))
             }
             return
@@ -578,7 +694,7 @@ class VoiceTranslateManager(private val latinIME: LatinIME) : SpeechRecognitionM
     private fun scheduleResetStatus(delayMillis: Long) {
         cancelResetStatusTimer()
         val runnable = Runnable {
-            if (isActive && speechRecognizer?.isListening != true && barView != null) {
+            if (isActive && !isCurrentlyListening() && activeDownloadJob?.isActive != true && barView != null) {
                 barView?.setStatusText(context.getString(R.string.voice_translate_status_tap_mic))
             }
         }
@@ -602,6 +718,9 @@ class VoiceTranslateManager(private val latinIME: LatinIME) : SpeechRecognitionM
     fun onInputViewFinished() {
         cancelResetStatusTimer()
         debounceJob?.cancel()
+        try { activeDownloadDialog?.dismiss() } catch (_: Exception) {}
+        activeDownloadDialog = null
+        tinyAsrRecognizer?.cancel()
         speechRecognizer?.stopListening()
         barView?.setListeningState(false)
     }
@@ -609,6 +728,12 @@ class VoiceTranslateManager(private val latinIME: LatinIME) : SpeechRecognitionM
     fun onDestroy() {
         cancelResetStatusTimer()
         debounceJob?.cancel()
+        activeDownloadJob?.cancel()
+        activeDownloadJob = null
+        try { activeDownloadDialog?.dismiss() } catch (_: Exception) {}
+        activeDownloadDialog = null
+        tinyAsrRecognizer?.destroy()
+        tinyAsrRecognizer = null
         speechRecognizer?.destroy()
         speechRecognizer = null
         barView = null
@@ -619,6 +744,8 @@ class VoiceTranslateManager(private val latinIME: LatinIME) : SpeechRecognitionM
     companion object {
         private const val TAG = "VoiceTranslateManager"
         const val PREF_TRANSLATE_PAIR_INDEX = "pref_translate_pair_index"
+        const val ENGINE_TINYASR = "tinyasr"
+        const val ENGINE_GOOGLE = "google"
 
         val SUPPORTED_PAIRS = listOf(
             TranslationPair("bn", "বাংলা", "benglish", "Benglish"),

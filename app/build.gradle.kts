@@ -13,13 +13,34 @@ android {
         applicationId = "helium314.keyboard"
         minSdk = 21
         targetSdk = 37
-        versionCode = 4350
-        versionName = "4.3.5"
+        versionCode = 4400
+        versionName = "4.4.0"
         ndk {
             abiFilters.clear()
             abiFilters.addAll(listOf("armeabi-v7a", "arm64-v8a", "x86", "x86_64"))
         }
         proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+    }
+
+    signingConfigs {
+        val debugKeystorePath = System.getenv("DEBUG_KEYSTORE_FILE")
+        if (!debugKeystorePath.isNullOrBlank() && file(debugKeystorePath).exists()) {
+            getByName("debug") {
+                storeFile = file(debugKeystorePath)
+                storePassword = System.getenv("DEBUG_KEYSTORE_PASSWORD").takeUnless { it.isNullOrBlank() } ?: "android"
+                keyAlias = System.getenv("DEBUG_KEY_ALIAS").takeUnless { it.isNullOrBlank() } ?: "androiddebugkey"
+                keyPassword = System.getenv("DEBUG_KEY_PASSWORD").takeUnless { it.isNullOrBlank() } ?: "android"
+            }
+        }
+        val releaseKeystorePath = System.getenv("KEYSTORE_FILE")
+        if (!releaseKeystorePath.isNullOrBlank() && file(releaseKeystorePath).exists()) {
+            create("release") {
+                storeFile = file(releaseKeystorePath)
+                storePassword = System.getenv("KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("KEY_ALIAS")
+                keyPassword = System.getenv("KEY_PASSWORD")
+            }
+        }
     }
 
     buildTypes {
@@ -28,12 +49,14 @@ android {
             isShrinkResources = false
             isDebuggable = false
             isJniDebuggable = false
+            signingConfigs.findByName("release")?.let { signingConfig = it }
         }
         create("nouserlib") { // same as release, but does not allow the user to provide a library
             isMinifyEnabled = true
             isShrinkResources = false
             isDebuggable = false
             isJniDebuggable = false
+            signingConfigs.findByName("release")?.let { signingConfig = it }
         }
         debug {
             // "normal" debug has minify for smaller APK to fit the GitHub 25 MB limit when zipped

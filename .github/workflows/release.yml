@@ -1,0 +1,209 @@
+name: Build & Publish Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag to publish (leave empty to use v<versionName> from app/build.gradle.kts)'
+        required: false
+        type: string
+      publish_release:
+        description: 'Publish APK directly to GitHub Releases'
+        required: false
+        default: true
+        type: boolean
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  NDK_VERSION: '28.2.13676358'
+  TINYASR_COMMIT: '82df8aaa266baacd80f54f80459028dd24e55b31'
+  TINYASR_PLATFORM: '21'
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Resolve version and release tag
+        id: meta
+        run: |
+          VERSION_NAME=$(grep -oP 'versionName\s*=\s*"\K[^"]+' app/build.gradle.kts | head -n1)
+          VERSION_CODE=$(grep -oP 'versionCode\s*=\s*\K[0-9]+' app/build.gradle.kts | head -n1)
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.release_tag }}"
+            [ -z "$TAG" ] && TAG="v${VERSION_NAME}"
+            PUBLISH="${{ inputs.publish_release }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+            PUBLISH="true"
+            if [ "$TAG" != "v${VERSION_NAME}" ]; then
+              echo "::warning::Tag ${TAG} does not match app/build.gradle.kts versionName (v${VERSION_NAME})."
+            fi
+          fi
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "publish=${PUBLISH}" >> "$GITHUB_OUTPUT"
+          echo "Building DASMO Keyboard ${TAG} (versionName=${VERSION_NAME}, versionCode=${VERSION_CODE}, publish=${PUBLISH})"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Ensure Android NDK ${{ env.NDK_VERSION }}
+        run: |
+          NDK_DIR="${ANDROID_HOME}/ndk/${NDK_VERSION}"
+          if [ ! -d "$NDK_DIR" ]; then
+            echo "Installing Android NDK ${NDK_VERSION}..."
+            yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --install "ndk;${NDK_VERSION}" >/dev/null
+          fi
+          echo "ANDROID_NDK_HOME=${NDK_DIR}" >> "$GITHUB_ENV"
+          ls -d "$NDK_DIR"
+
+      - name: Set up Rust toolchain for Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
+
+      - name: Cache TinyASR Android static libraries
+        id: tinyasr-cache
+        uses: actions/cache@v6
+        with:
+          path: app/src/main/jni/tinyasr/libs
+          key: tinyasr-android-${{ env.TINYASR_COMMIT }}-ndk${{ env.NDK_VERSION }}-api${{ env.TINYASR_PLATFORM }}-4abis
+
+      - name: Install cargo-ndk
+        if: steps.tinyasr-cache.outputs.cache-hit != 'true'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      - name: Build Telegram TinyASR static libraries
+        if: steps.tinyasr-cache.outputs.cache-hit != 'true'
+        run: |
+          chmod +x scripts/build-tinyasr-android.sh
+          TINYASR_COMMIT="${TINYASR_COMMIT}" ANDROID_PLATFORM="${TINYASR_PLATFORM}" bash scripts/build-tinyasr-android.sh
+
+      - name: Verify TinyASR static libraries exist
+        run: |
+          for abi in arm64-v8a armeabi-v7a x86 x86_64; do
+            test -f "app/src/main/jni/tinyasr/libs/${abi}/libtinyasr.a"
+            ls -lh "app/src/main/jni/tinyasr/libs/${abi}/libtinyasr.a"
+          done
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Configure optional persistent signing keystores
+        id: signing
+        env:
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
+            echo "$DEBUG_KEYSTORE_BASE64" | base64 --decode > "${RUNNER_TEMP}/debug.keystore"
+            echo "DEBUG_KEYSTORE_FILE=${RUNNER_TEMP}/debug.keystore" >> "$GITHUB_ENV"
+            echo "Using persistent DEBUG_KEYSTORE_BASE64 secret for seamless in-app upgrades."
+          else
+            echo "::warning::DEBUG_KEYSTORE_BASE64 secret is not configured. Using runner-generated debug keystore (configure DEBUG_KEYSTORE_BASE64 so future in-app updates never hit signature conflicts)."
+          fi
+
+          if [ -n "$RELEASE_KEYSTORE_BASE64" ]; then
+            echo "$RELEASE_KEYSTORE_BASE64" | base64 --decode > "${RUNNER_TEMP}/release.keystore"
+            echo "KEYSTORE_FILE=${RUNNER_TEMP}/release.keystore" >> "$GITHUB_ENV"
+            echo "has_release_key=true" >> "$GITHUB_OUTPUT"
+            echo "Using RELEASE_KEYSTORE_BASE64 secret to build signed release APK."
+          else
+            echo "has_release_key=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Run unit tests
+        run: |
+          ./gradlew testDebugUnitTest \
+            --tests "helium314.keyboard.VoiceTranslateTest" \
+            --tests "helium314.keyboard.AppUpdateTest" \
+            --tests "helium314.keyboard.TinyAsrTest"
+
+      - name: Build debug APK (in-app updater compatible)
+        env:
+          DEBUG_KEYSTORE_PASSWORD: ${{ secrets.DEBUG_KEYSTORE_PASSWORD }}
+          DEBUG_KEY_ALIAS: ${{ secrets.DEBUG_KEY_ALIAS }}
+          DEBUG_KEY_PASSWORD: ${{ secrets.DEBUG_KEY_PASSWORD }}
+        run: ./gradlew assembleDebug
+
+      - name: Build signed release APK (when release keystore secret is configured)
+        if: steps.signing.outputs.has_release_key == 'true'
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: ./gradlew assembleRelease
+
+      - name: Collect APKs, verify TinyASR JNI, and generate SHA-256 checksums
+        run: |
+          rm -rf dist && mkdir -p dist
+          cp app/build/outputs/apk/debug/*-debug*.apk dist/
+          if ls app/build/outputs/apk/release/*-release.apk >/dev/null 2>&1; then
+            cp app/build/outputs/apk/release/*-release.apk dist/
+          fi
+
+          DEBUG_APK=$(ls dist/*-debug*.apk | head -n1)
+          echo "Verifying libtinyasr_jni.so inside ${DEBUG_APK}:"
+          for abi in arm64-v8a armeabi-v7a x86 x86_64; do
+            unzip -l "$DEBUG_APK" | grep "lib/${abi}/libtinyasr_jni.so"
+          done
+
+          cd dist
+          sha256sum *.apk > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          ls -lh
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: DASMO-Keyboard-${{ steps.meta.outputs.release_tag }}
+          path: dist/*
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.publish == 'true'
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.meta.outputs.release_tag }}
+          name: DASMO Keyboard ${{ steps.meta.outputs.release_tag }}
+          files: dist/*
+          generate_release_notes: true
+          make_latest: 'true'
+          draft: false
+          prerelease: false
+          body: |
+            ### DASMO Keyboard ${{ steps.meta.outputs.release_tag }}
+
+            - **Automatic In-App Update Ready**: Existing users can update directly from **Settings → About → Check for Updates**.
+            - **Telegram TinyASR On-Device Speech-to-Text**: Offline Bengali voice recognition (`bn.tzf` + `silero_vad.onnx` + `tinypar.tpar`) powered by Telegram's quantized INT4 Zipformer engine, with Google Speech Recognition fallback.
+            - **Bangla ↔ Benglish Typing**: Auto-converts on Spacebar with zero extra taps.
+
+      - name: Upload failure reports
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-failure-reports
+          path: '*/build/reports'

@@ -16,4 +16,6 @@ tools/*.txt
 *.diff
 *.sh
 
+!scripts/build-tinyasr-android.sh
+app/src/main/jni/tinyasr/libs/
 release_apk/

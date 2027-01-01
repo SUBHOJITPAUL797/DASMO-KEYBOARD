@@ -3,21 +3,57 @@ name: Build debug APK
 on:
   workflow_dispatch:
 
+env:
+  NDK_VERSION: '28.2.13676358'
+  TINYASR_COMMIT: '82df8aaa266baacd80f54f80459028dd24e55b31'
+  TINYASR_PLATFORM: '21'
+
 jobs:
   build:
-
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - name: Set up JDK
-        uses: actions/setup-java@v4
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
         with:
           java-version: '17'
           distribution: 'temurin'
 
-      - uses: gradle/actions/setup-gradle@v3
+      - name: Ensure Android NDK ${{ env.NDK_VERSION }}
+        run: |
+          NDK_DIR="${ANDROID_HOME}/ndk/${NDK_VERSION}"
+          if [ ! -d "$NDK_DIR" ]; then
+            yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --install "ndk;${NDK_VERSION}" >/dev/null
+          fi
+          echo "ANDROID_NDK_HOME=${NDK_DIR}" >> "$GITHUB_ENV"
+
+      - name: Set up Rust toolchain for Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
+
+      - name: Cache TinyASR Android static libraries
+        id: tinyasr-cache
+        uses: actions/cache@v6
+        with:
+          path: app/src/main/jni/tinyasr/libs
+          key: tinyasr-android-${{ env.TINYASR_COMMIT }}-ndk${{ env.NDK_VERSION }}-api${{ env.TINYASR_PLATFORM }}-4abis
+
+      - name: Install cargo-ndk
+        if: steps.tinyasr-cache.outputs.cache-hit != 'true'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      - name: Build Telegram TinyASR static libraries
+        if: steps.tinyasr-cache.outputs.cache-hit != 'true'
+        run: |
+          chmod +x scripts/build-tinyasr-android.sh
+          TINYASR_COMMIT="${TINYASR_COMMIT}" ANDROID_PLATFORM="${TINYASR_PLATFORM}" bash scripts/build-tinyasr-android.sh
+
+      - uses: gradle/actions/setup-gradle@v6
 
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
@@ -26,13 +62,13 @@ jobs:
         run: ./gradlew assembleDebug
 
       - name: Upload APK
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: DASMO-Keyboard-debug
           path: app/build/outputs/apk/debug/*-debug*.apk
 
       - name: Archive reports for failed job
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: reports
           path: '*/build/reports'

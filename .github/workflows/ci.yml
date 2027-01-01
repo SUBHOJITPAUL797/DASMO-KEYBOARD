@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+    paths-ignore:
+      - '**.md'
+      - 'fastlane/**'
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-verify:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Validate XML resources
+        run: |
+          python3 -c '
+          import pathlib, sys, xml.etree.ElementTree as ET
+          errors = []
+          for p in pathlib.Path("app/src").rglob("*.xml"):
+              try:
+                  ET.parse(p)
+              except ET.ParseError as e:
+                  errors.append(f"{p}: {e}")
+          if errors:
+              print("\n".join(errors), file=sys.stderr)
+              sys.exit(1)
+          print("All XML files validated cleanly.")
+          '
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Compile and run feature unit tests
+        run: |
+          ./gradlew compileDebugKotlin compileDebugJavaWithJavac testDebugUnitTest \
+            --tests "helium314.keyboard.VoiceTranslateTest" \
+            --tests "helium314.keyboard.AppUpdateTest" \
+            --tests "helium314.keyboard.TinyAsrTest"
+
+      - name: Upload test reports on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-test-reports
+          path: app/build/reports/tests
