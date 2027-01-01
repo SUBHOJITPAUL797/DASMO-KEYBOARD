@@ -43,6 +43,9 @@ mkdir -p "${OUT_BASE}/include"
 cp -f "${WORK_DIR}/include/tinyasr.h" "${OUT_BASE}/include/tinyasr.h"
 cp -f "${WORK_DIR}/LICENSE" "${OUT_BASE}/LICENSE"
 
+# tinyasr's ARMv7 inline asm kernels require NEON (default on modern NDK armeabi-v7a)
+export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_RUSTFLAGS="${CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_RUSTFLAGS:--C target-feature=+neon}"
+
 CARGO_NDK_ARGS=()
 for abi in ${REQUESTED_ABIS}; do
     CARGO_NDK_ARGS+=(-t "${abi}")
