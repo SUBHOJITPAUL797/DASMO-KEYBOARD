@@ -102,13 +102,14 @@ class VoiceTranslateBarView @JvmOverloads constructor(
         }
         binding.btnTargetToggle.background = pillBg
 
-        // Translate Text Button background
+        // Translate Text Button background with luminance-aware icon contrast
+        val accentIconColor = if (ColorUtils.calculateLuminance(activeAccentColor) > 0.5) Color.BLACK else Color.WHITE
         val translateBg = GradientDrawable().apply {
             shape = GradientDrawable.OVAL
             setColor(activeAccentColor)
         }
         binding.btnTranslateText.background = translateBg
-        binding.btnTranslateText.setColorFilter(Color.WHITE)
+        binding.btnTranslateText.setColorFilter(accentIconColor)
     }
 
     fun updateTargetLanguage(targetLang: String) {
@@ -124,12 +125,13 @@ class VoiceTranslateBarView @JvmOverloads constructor(
     fun setListeningState(isListening: Boolean) {
         binding.btnMic.isActivated = isListening
         if (isListening) {
+            val activeIconColor = if (ColorUtils.calculateLuminance(activeAccentColor) > 0.5) Color.BLACK else Color.WHITE
             val activeMicBg = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(activeAccentColor)
             }
             binding.btnMic.background = activeMicBg
-            binding.btnMic.setColorFilter(Color.WHITE)
+            binding.btnMic.setColorFilter(activeIconColor)
         } else {
             val idleMicBg = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL

@@ -9,6 +9,7 @@ import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.WindowManager
 import android.view.inputmethod.InputConnection
 import androidx.core.content.ContextCompat
@@ -69,7 +70,12 @@ class VoiceTranslateManager(private val latinIME: LatinIME) : SpeechRecognitionM
         return (tinyAsrRecognizer?.isListening == true) || (speechRecognizer?.isListening == true)
     }
 
-    val wordCache = HashMap<String, String>()
+    // Bounded LRU cache to prevent unbounded memory growth across long keyboard lifetimes
+    val wordCache: MutableMap<String, String> = object : LinkedHashMap<String, String>(128, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean {
+            return size > MAX_WORD_CACHE_SIZE
+        }
+    }
 
     var isActive: Boolean = false
         private set
@@ -77,6 +83,15 @@ class VoiceTranslateManager(private val latinIME: LatinIME) : SpeechRecognitionM
     private var cachedSourceText: String = ""
     private var cachedTranslatedText: String = ""
     private var resetStatusRunnable: Runnable? = null
+    private var suppressSelfChangeUntilMs: Long = 0L
+
+    private fun suppressSelfChangeWindow(durationMs: Long = SELF_CHANGE_SUPPRESS_MS) {
+        suppressSelfChangeUntilMs = SystemClock.elapsedRealtime() + durationMs
+    }
+
+    private fun isSelfChangeSuppressed(): Boolean {
+        return SystemClock.elapsedRealtime() < suppressSelfChangeUntilMs
+    }
 
     private var currentPairIndex: Int
         get() = prefs.getInt(PREF_TRANSLATE_PAIR_INDEX, 0).coerceIn(0, SUPPORTED_PAIRS.lastIndex)
@@ -94,6 +109,7 @@ class VoiceTranslateManager(private val latinIME: LatinIME) : SpeechRecognitionM
     }
 
     fun open() {
+        if (latinIME.isCurrentFieldPassword) return
         isActive = true
 
         val view = barView ?: VoiceTranslateBarView(context).also { barView = it }
@@ -139,6 +155,23 @@ class VoiceTranslateManager(private val latinIME: LatinIME) : SpeechRecognitionM
 
         // Check if there is already typed text in editor to preview immediately
         onEditorTextChanged()
+    }
+
+    /**
+     * Re-attaches the active translation strip if SuggestionStripView is recreated
+     * due to orientation change, keyboard reload, or theme update.
+     */
+    fun onSuggestionStripRecreated() {
+        if (!isActive) return
+        if (latinIME.isCurrentFieldPassword) {
+            close()
+            return
+        }
+        val view = barView ?: return
+        view.applyThemeColors()
+        val pair = currentPair
+        view.updateLanguagePair(pair.sourceName, pair.targetName)
+        latinIME.suggestionStripView?.setVoiceTranslateView(view)
     }
 
     fun close() {
@@ -341,6 +374,11 @@ class VoiceTranslateManager(private val latinIME: LatinIME) : SpeechRecognitionM
 
     fun onEditorTextChanged() {
         if (!isActive) return
+        if (latinIME.isCurrentFieldPassword) {
+            close()
+            return
+        }
+        if (isSelfChangeSuppressed()) return
         if (isCurrentlyListening()) return
 
         debounceJob?.cancel()
@@ -363,12 +401,14 @@ class VoiceTranslateManager(private val latinIME: LatinIME) : SpeechRecognitionM
         // Debounce live translation preview by 300ms
         debounceJob = scope.launch {
             delay(300)
+            if (!isActive || latinIME.isCurrentFieldPassword) return@launch
             val effectiveSource = resolveSourceLang(currentText, currentPair.sourceCode)
             val result = TranslationService.translate(
                 text = currentText,
                 sourceLang = effectiveSource,
                 targetLang = currentPair.targetCode
             )
+            if (!isActive || latinIME.isCurrentFieldPassword) return@launch
             result.fold(
                 onSuccess = { translated ->
                     if (translated.isNotBlank()) {
@@ -384,7 +424,7 @@ class VoiceTranslateManager(private val latinIME: LatinIME) : SpeechRecognitionM
     }
 
     fun translateAndReplaceCurrentText() {
-        if (!isActive) return
+        if (!isActive || latinIME.isCurrentFieldPassword) return
         val ic = latinIME.currentInputConnection ?: return
         debounceJob?.cancel()
 
@@ -408,10 +448,12 @@ class VoiceTranslateManager(private val latinIME: LatinIME) : SpeechRecognitionM
                 sourceLang = effectiveSource,
                 targetLang = currentPair.targetCode
             )
+            if (!isActive || latinIME.isCurrentFieldPassword) return@launch
+            val freshIc = latinIME.currentInputConnection ?: return@launch
             result.fold(
                 onSuccess = { translated ->
                     if (translated.isNotBlank()) {
-                        applyTranslationToInputConnection(ic, textToTranslate, translated)
+                        applyTranslationToInputConnection(freshIc, textToTranslate, translated)
                     } else {
                         barView?.setStatusText(context.getString(R.string.voice_translate_error_translation))
                         scheduleResetStatus(2000)
@@ -431,6 +473,7 @@ class VoiceTranslateManager(private val latinIME: LatinIME) : SpeechRecognitionM
         originalText: String,
         translatedText: String
     ) {
+        suppressSelfChangeWindow()
         val selected = ic.getSelectedText(0)?.toString()
         if (!selected.isNullOrBlank()) {
             ic.commitText(translatedText, 1)
@@ -457,6 +500,10 @@ class VoiceTranslateManager(private val latinIME: LatinIME) : SpeechRecognitionM
 
     fun onSpacePressed() {
         if (!isActive) return
+        if (latinIME.isCurrentFieldPassword) {
+            close()
+            return
+        }
         val ic = latinIME.currentInputConnection ?: return
         val textBefore = ic.getTextBeforeCursor(200, 0)?.toString() ?: ""
         if (!textBefore.endsWith(" ")) return
@@ -503,8 +550,9 @@ class VoiceTranslateManager(private val latinIME: LatinIME) : SpeechRecognitionM
                 onSuccess = { convertedWord ->
                     if (convertedWord.isNotBlank()) {
                         wordCache[lastWord] = convertedWord
-                        if (convertedWord != lastWord) {
-                            replaceWordInInputConnection(ic, lastWord, convertedWord)
+                        if (convertedWord != lastWord && isActive && !latinIME.isCurrentFieldPassword) {
+                            val freshIc = latinIME.currentInputConnection ?: return@fold
+                            replaceWordInInputConnection(freshIc, lastWord, convertedWord)
                         }
                     }
                 },
@@ -520,6 +568,7 @@ class VoiceTranslateManager(private val latinIME: LatinIME) : SpeechRecognitionM
         lastWord: String,
         convertedWord: String
     ): Boolean {
+        suppressSelfChangeWindow()
         val replaced = replaceWord(ic, lastWord, convertedWord)
         if (replaced) {
             cachedSourceText = ""
@@ -592,6 +641,11 @@ class VoiceTranslateManager(private val latinIME: LatinIME) : SpeechRecognitionM
         barView?.setListeningState(false)
     }
 
+    private fun commitSpeechText(text: String) {
+        suppressSelfChangeWindow()
+        latinIME.onTextInput(text)
+    }
+
     private fun translateAndCommitSpeech(speechText: String) {
         val pair = currentPair
         if (pair.targetCode == "benglish") {
@@ -601,13 +655,13 @@ class VoiceTranslateManager(private val latinIME: LatinIME) : SpeechRecognitionM
                     onSuccess = { benglishText ->
                         val textToCommit = if (benglishText.isNotBlank()) benglishText else speechText
                         barView?.setStatusText("✓ $textToCommit")
-                        latinIME.onTextInput(textToCommit)
+                        commitSpeechText(textToCommit)
                         scheduleResetStatus(3000)
                     },
                     onFailure = { error ->
                         Log.e(TAG, "Speech romanize error", error)
                         barView?.setStatusText("✓ $speechText")
-                        latinIME.onTextInput(speechText)
+                        commitSpeechText(speechText)
                         scheduleResetStatus(3000)
                     }
                 )
@@ -622,7 +676,7 @@ class VoiceTranslateManager(private val latinIME: LatinIME) : SpeechRecognitionM
             // If speech contains Bengali script, do NOT translate — commit directly to active field!
             if (hasBengali && !hasLatin) {
                 barView?.setStatusText("✓ $speechText")
-                latinIME.onTextInput(speechText)
+                commitSpeechText(speechText)
                 scheduleResetStatus(3000)
                 return
             }
@@ -635,16 +689,15 @@ class VoiceTranslateManager(private val latinIME: LatinIME) : SpeechRecognitionM
                         onSuccess = { bengaliText ->
                             val textToCommit = if (bengaliText.isNotBlank()) bengaliText else speechText
                             barView?.setStatusText("✓ $textToCommit")
-                            latinIME.onTextInput(textToCommit)
+                            commitSpeechText(textToCommit)
                             scheduleResetStatus(3000)
                         },
                         onFailure = { error ->
                             Log.e(TAG, "Speech Benglish transliteration error", error)
-                            // Fallback to translation service or commit speech text
                             val fallback = TranslationService.translate(speechText, "benglish", "bn")
                             val fallbackText = fallback.getOrNull()?.takeIf { it.isNotBlank() } ?: speechText
                             barView?.setStatusText("✓ $fallbackText")
-                            latinIME.onTextInput(fallbackText)
+                            commitSpeechText(fallbackText)
                             scheduleResetStatus(3000)
                         }
                     )
@@ -654,7 +707,7 @@ class VoiceTranslateManager(private val latinIME: LatinIME) : SpeechRecognitionM
 
             // Neither Bengali nor Latin (e.g. numbers, emojis, punctuation)
             barView?.setStatusText("✓ $speechText")
-            latinIME.onTextInput(speechText)
+            commitSpeechText(speechText)
             scheduleResetStatus(3000)
             return
         }
@@ -671,20 +724,19 @@ class VoiceTranslateManager(private val latinIME: LatinIME) : SpeechRecognitionM
             result.fold(
                 onSuccess = { translatedText ->
                     if (translatedText.isNotBlank()) {
-                        latinIME.onTextInput(translatedText)
+                        commitSpeechText(translatedText)
                         barView?.setStatusText("✓ $translatedText")
                         scheduleResetStatus(3000)
                     } else {
                         barView?.setStatusText(speechText)
-                        latinIME.onTextInput(speechText)
+                        commitSpeechText(speechText)
                         scheduleResetStatus(3000)
                     }
                 },
                 onFailure = { error ->
                     Log.e(TAG, "Speech translation error", error)
                     barView?.setStatusText(context.getString(R.string.voice_translate_error_translation))
-                    // Fallback: commit original speech text if translation network fails
-                    latinIME.onTextInput(speechText)
+                    commitSpeechText(speechText)
                     scheduleResetStatus(3500)
                 }
             )
@@ -730,6 +782,7 @@ class VoiceTranslateManager(private val latinIME: LatinIME) : SpeechRecognitionM
         debounceJob?.cancel()
         activeDownloadJob?.cancel()
         activeDownloadJob = null
+        VoicePermissionActivity.onPermissionResult = null
         try { activeDownloadDialog?.dismiss() } catch (_: Exception) {}
         activeDownloadDialog = null
         tinyAsrRecognizer?.destroy()
@@ -743,6 +796,8 @@ class VoiceTranslateManager(private val latinIME: LatinIME) : SpeechRecognitionM
 
     companion object {
         private const val TAG = "VoiceTranslateManager"
+        private const val MAX_WORD_CACHE_SIZE = 500
+        private const val SELF_CHANGE_SUPPRESS_MS = 300L
         const val PREF_TRANSLATE_PAIR_INDEX = "pref_translate_pair_index"
         const val ENGINE_TINYASR = "tinyasr"
         const val ENGINE_GOOGLE = "google"

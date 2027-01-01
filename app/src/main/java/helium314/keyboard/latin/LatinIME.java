@@ -689,6 +689,9 @@ public class LatinIME extends InputMethodService implements
         if (hasSuggestionStripView()) {
             mSuggestionStripView.setRtl(mRichImm.getCurrentSubtype().isRtlSubtype());
             mSuggestionStripView.setListener(this, view);
+            if (mVoiceTranslateManager != null && mVoiceTranslateManager.isActive()) {
+                mVoiceTranslateManager.onSuggestionStripRecreated();
+            }
         }
     }
 
@@ -800,6 +803,9 @@ public class LatinIME extends InputMethodService implements
         mKeyboardSwitcher.updateKeyboardTheme(mDisplayContext);
         MainKeyboardView mainKeyboardView = mKeyboardSwitcher.getMainKeyboardView();
         currentSettingsValues = mSettings.getCurrent(); // settingsValues may have been reloaded
+        if (isCurrentFieldPassword() && mVoiceTranslateManager != null && mVoiceTranslateManager.isActive()) {
+            mVoiceTranslateManager.close();
+        }
 
         if (editorInfo == null) {
             Log.e(TAG, "Null EditorInfo in onStartInputView()");
@@ -970,7 +976,7 @@ public class LatinIME extends InputMethodService implements
     public void onUpdateSelection(int oldSelStart, int oldSelEnd, int newSelStart, int newSelEnd,
                                   int composingSpanStart, int composingSpanEnd) {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, composingSpanStart, composingSpanEnd);
-        if (mVoiceTranslateManager != null && mVoiceTranslateManager.isActive()) {
+        if (mVoiceTranslateManager != null && mVoiceTranslateManager.isActive() && !isCurrentFieldPassword()) {
             mVoiceTranslateManager.onEditorTextChanged();
         }
         if (DebugFlags.DEBUG_ENABLED) {
@@ -1264,7 +1270,7 @@ public class LatinIME extends InputMethodService implements
         updateStateAfterInputTransaction(completeInputTransaction);
         mKeyboardSwitcher.onEvent(event, getCurrentAutoCapsState(), getCurrentRecapitalizeState());
         if (event.getCodePoint() == Constants.CODE_SPACE || event.getKeyCode() == Constants.CODE_SPACE) {
-            if (mVoiceTranslateManager != null && mVoiceTranslateManager.isActive()) {
+            if (mVoiceTranslateManager != null && mVoiceTranslateManager.isActive() && !isCurrentFieldPassword()) {
                 mVoiceTranslateManager.onSpacePressed();
             }
         }
@@ -1279,7 +1285,7 @@ public class LatinIME extends InputMethodService implements
         updateStateAfterInputTransaction(completeInputTransaction);
         mInputLogic.restartSuggestionsOnWordTouchedByCursor(mSettings.getCurrent());
         mKeyboardSwitcher.onEvent(event, getCurrentAutoCapsState(), getCurrentRecapitalizeState());
-        if (mVoiceTranslateManager != null && mVoiceTranslateManager.isActive()) {
+        if (mVoiceTranslateManager != null && mVoiceTranslateManager.isActive() && !isCurrentFieldPassword()) {
             mVoiceTranslateManager.onEditorTextChanged();
         }
     }
@@ -1340,6 +1346,11 @@ public class LatinIME extends InputMethodService implements
 
     public boolean isVoiceTranslateActive() {
         return mVoiceTranslateManager != null && mVoiceTranslateManager.isActive();
+    }
+
+    public boolean isCurrentFieldPassword() {
+        final SettingsValues current = mSettings.getCurrent();
+        return current != null && current.mInputAttributes != null && current.mInputAttributes.mIsPasswordField;
     }
 
     private void setSuggestedWords(SuggestedWords suggestedWords) {

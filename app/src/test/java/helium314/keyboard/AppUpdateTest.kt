@@ -98,4 +98,18 @@ class AppUpdateTest {
             apkUrl
         )
     }
+
+    @Test
+    fun testParseSha256ForAsset() {
+        val hash1 = "5362562bf15ca14f5fa3d5dc7c4ccc48173054ba5f2fe8730f23cd6094ca992f"
+        val hash2 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        val checksums = """
+            $hash1  DASMO_Keyboard_4.4.0-debug.apk
+            $hash2 *DASMO_Keyboard_4.4.0-release.apk
+        """.trimIndent()
+        assertEquals(hash1, AppUpdateManager.parseSha256ForAsset(checksums, "DASMO_Keyboard_4.4.0-debug.apk"))
+        assertEquals(hash2, AppUpdateManager.parseSha256ForAsset(checksums, "DASMO_Keyboard_4.4.0-release.apk"))
+        assertEquals(null, AppUpdateManager.parseSha256ForAsset(checksums, "missing.apk"))
+        assertEquals(null, AppUpdateManager.parseSha256ForAsset("short  DASMO_Keyboard_4.4.0-debug.apk", "DASMO_Keyboard_4.4.0-debug.apk"))
+    }
 }

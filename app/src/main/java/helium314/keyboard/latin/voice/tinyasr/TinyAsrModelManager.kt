@@ -9,6 +9,7 @@ import helium314.keyboard.latin.utils.prefs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import java.io.File
@@ -40,6 +41,9 @@ object TinyAsrModelManager {
 
     // Approximate total download size (34.17 + 1.85 + 0.68 MiB)
     const val APPROX_TOTAL_DOWNLOAD_BYTES = 38_480_000L
+    // Require enough free space for downloaded .gz + unpacked .tzf/.onnx/.tpar files safely
+    private const val MIN_REQUIRED_FREE_BYTES = 120L * 1024L * 1024L
+    private val downloadMutex = Mutex()
 
     private const val DIR_NAME = "tinyasr"
     private const val FILE_BN = "bn.tzf"
@@ -185,10 +189,20 @@ object TinyAsrModelManager {
         maxVersion: Int = TinyAsrNative.versionOrDefault(),
         onProgress: (DownloadProgress) -> Unit
     ): Result<ModelPaths> = withContext(Dispatchers.IO) {
+        if (!downloadMutex.tryLock()) {
+            return@withContext Result.failure(IOException("TinyASR download is already in progress"))
+        }
         try {
             val dir = modelsDir(context)
             if (!dir.exists() && !dir.mkdirs()) {
                 return@withContext Result.failure(IOException("Could not create TinyASR directory"))
+            }
+
+            val usableBytes = dir.usableSpace
+            if (usableBytes in 1L until MIN_REQUIRED_FREE_BYTES) {
+                return@withContext Result.failure(
+                    IOException("Not enough free storage (need at least 120 MB free)")
+                )
             }
 
             withContext(Dispatchers.Main) {
@@ -270,6 +284,8 @@ object TinyAsrModelManager {
         } catch (e: Exception) {
             Log.e(TAG, "TinyASR model download failed", e)
             Result.failure(e)
+        } finally {
+            downloadMutex.unlock()
         }
     }
 
@@ -383,7 +399,11 @@ object TinyAsrModelManager {
         var urlStr = initialUrl
         var redirects = 0
         while (redirects < 8) {
-            val connection = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            val parsedUrl = URL(urlStr)
+            if (!parsedUrl.protocol.equals("https", ignoreCase = true)) {
+                throw IOException("Refusing insecure redirect protocol: ${parsedUrl.protocol}")
+            }
+            val connection = (parsedUrl.openConnection() as HttpURLConnection).apply {
                 instanceFollowRedirects = true
                 connectTimeout = timeoutMs
                 readTimeout = timeoutMs

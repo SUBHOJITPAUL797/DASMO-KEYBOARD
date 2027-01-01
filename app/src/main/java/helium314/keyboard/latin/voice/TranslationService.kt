@@ -33,22 +33,26 @@ object TranslationService {
         runCatching {
             val encodedQuery = URLEncoder.encode(trimmed, "UTF-8")
             val urlString = "https://inputtools.google.com/request?text=$encodedQuery&itc=bn-t-i0-und&num=5"
-            val url = URL(urlString)
-            val connection = (url.openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = READ_TIMEOUT_MS
-                setRequestProperty("User-Agent", USER_AGENT)
-                setRequestProperty("Accept", "application/json, text/plain, */*")
-            }
+            var connection: HttpURLConnection? = null
+            try {
+                connection = (URL(urlString).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = CONNECT_TIMEOUT_MS
+                    readTimeout = READ_TIMEOUT_MS
+                    setRequestProperty("User-Agent", USER_AGENT)
+                    setRequestProperty("Accept", "application/json, text/plain, */*")
+                }
 
-            val responseCode = connection.responseCode
-            if (responseCode != HttpURLConnection.HTTP_OK) {
-                throw IllegalStateException("HTTP error $responseCode: ${connection.responseMessage}")
-            }
+                val responseCode = connection.responseCode
+                if (responseCode != HttpURLConnection.HTTP_OK) {
+                    throw IllegalStateException("HTTP error $responseCode: ${connection.responseMessage}")
+                }
 
-            val responseText = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            parseInputToolsResponse(responseText)
+                val responseText = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                parseInputToolsResponse(responseText)
+            } finally {
+                connection?.disconnect()
+            }
         }
     }
 
@@ -91,22 +95,26 @@ object TranslationService {
         runCatching {
             val encodedQuery = URLEncoder.encode(trimmed, "UTF-8")
             val urlString = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=bn&tl=en&dt=rm&q=$encodedQuery"
-            val url = URL(urlString)
-            val connection = (url.openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = READ_TIMEOUT_MS
-                setRequestProperty("User-Agent", "GoogleTranslate/6.28.0.RC05.420624444 (Linux; U; Android 12; Pixel 6)")
-                setRequestProperty("Accept", "*/*")
-            }
+            var connection: HttpURLConnection? = null
+            try {
+                connection = (URL(urlString).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = CONNECT_TIMEOUT_MS
+                    readTimeout = READ_TIMEOUT_MS
+                    setRequestProperty("User-Agent", "GoogleTranslate/6.28.0.RC05.420624444 (Linux; U; Android 12; Pixel 6)")
+                    setRequestProperty("Accept", "*/*")
+                }
 
-            val responseCode = connection.responseCode
-            if (responseCode != HttpURLConnection.HTTP_OK) {
-                throw IllegalStateException("HTTP error $responseCode: ${connection.responseMessage}")
-            }
+                val responseCode = connection.responseCode
+                if (responseCode != HttpURLConnection.HTTP_OK) {
+                    throw IllegalStateException("HTTP error $responseCode: ${connection.responseMessage}")
+                }
 
-            val responseText = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            parseRomanizeResponse(responseText)
+                val responseText = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                parseRomanizeResponse(responseText)
+            } finally {
+                connection?.disconnect()
+            }
         }
     }
 
@@ -199,22 +207,26 @@ object TranslationService {
         return runCatching {
             val encodedQuery = URLEncoder.encode(text, "UTF-8")
             val urlString = "https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=$sourceLang&tl=$targetLang&q=$encodedQuery"
-            val url = URL(urlString)
-            val connection = (url.openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = READ_TIMEOUT_MS
-                setRequestProperty("User-Agent", USER_AGENT)
-                setRequestProperty("Accept", "application/json, text/plain, */*")
-            }
+            var connection: HttpURLConnection? = null
+            try {
+                connection = (URL(urlString).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = CONNECT_TIMEOUT_MS
+                    readTimeout = READ_TIMEOUT_MS
+                    setRequestProperty("User-Agent", USER_AGENT)
+                    setRequestProperty("Accept", "application/json, text/plain, */*")
+                }
 
-            val responseCode = connection.responseCode
-            if (responseCode != HttpURLConnection.HTTP_OK) {
-                throw IllegalStateException("HTTP error $responseCode: ${connection.responseMessage}")
-            }
+                val responseCode = connection.responseCode
+                if (responseCode != HttpURLConnection.HTTP_OK) {
+                    throw IllegalStateException("HTTP error $responseCode: ${connection.responseMessage}")
+                }
 
-            val responseText = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            parseClients5Response(responseText)
+                val responseText = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                parseClients5Response(responseText)
+            } finally {
+                connection?.disconnect()
+            }
         }
     }
 
@@ -222,22 +234,26 @@ object TranslationService {
         return runCatching {
             val encodedQuery = URLEncoder.encode(text, "UTF-8")
             val urlString = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=$sourceLang&tl=$targetLang&dt=t&q=$encodedQuery"
-            val url = URL(urlString)
-            val connection = (url.openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = READ_TIMEOUT_MS
-                setRequestProperty("User-Agent", USER_AGENT)
-                setRequestProperty("Accept", "*/*")
-            }
+            var connection: HttpURLConnection? = null
+            try {
+                connection = (URL(urlString).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = CONNECT_TIMEOUT_MS
+                    readTimeout = READ_TIMEOUT_MS
+                    setRequestProperty("User-Agent", USER_AGENT)
+                    setRequestProperty("Accept", "*/*")
+                }
 
-            val responseCode = connection.responseCode
-            if (responseCode != HttpURLConnection.HTTP_OK) {
-                throw IllegalStateException("HTTP error $responseCode: ${connection.responseMessage}")
-            }
+                val responseCode = connection.responseCode
+                if (responseCode != HttpURLConnection.HTTP_OK) {
+                    throw IllegalStateException("HTTP error $responseCode: ${connection.responseMessage}")
+                }
 
-            val responseText = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            parseGoogleApisResponse(responseText)
+                val responseText = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                parseGoogleApisResponse(responseText)
+            } finally {
+                connection?.disconnect()
+            }
         }
     }
 

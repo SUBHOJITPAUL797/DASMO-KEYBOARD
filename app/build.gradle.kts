@@ -13,8 +13,10 @@ android {
         applicationId = "helium314.keyboard"
         minSdk = 21
         targetSdk = 37
-        versionCode = 4400
-        versionName = "4.4.0"
+        val overrideVersionCode = (project.findProperty("overrideVersionCode") as? String)?.toIntOrNull()
+        val overrideVersionName = (project.findProperty("overrideVersionName") as? String)?.takeIf { it.isNotBlank() }
+        versionCode = overrideVersionCode ?: 4400
+        versionName = overrideVersionName ?: "4.4.0"
         ndk {
             abiFilters.clear()
             abiFilters.addAll(listOf("armeabi-v7a", "arm64-v8a", "x86", "x86_64"))

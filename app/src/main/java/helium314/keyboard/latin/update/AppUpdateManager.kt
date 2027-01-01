@@ -3,6 +3,7 @@ package helium314.keyboard.latin.update
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.os.Build
@@ -27,11 +28,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
 import java.util.Locale
 
 object AppUpdateManager {
@@ -47,7 +50,8 @@ object AppUpdateManager {
         val apkUrl: String,
         val apkFileName: String,
         val apkSize: Long,
-        val isNewer: Boolean
+        val isNewer: Boolean,
+        val expectedSha256: String? = null
     )
 
     /**
@@ -114,10 +118,13 @@ object AppUpdateManager {
             }
 
             var chosenAsset: JSONObject? = null
+            var checksumsUrl: String? = null
             for (i in 0 until assets.length()) {
                 val asset = assets.getJSONObject(i)
                 val name = asset.optString("name", "")
-                if (name.endsWith(".apk", ignoreCase = true)) {
+                if (name.equals("SHA256SUMS.txt", ignoreCase = true)) {
+                    checksumsUrl = asset.optString("browser_download_url", "").takeIf { it.isNotBlank() }
+                } else if (name.endsWith(".apk", ignoreCase = true)) {
                     if (BuildConfig.DEBUG && name.contains("debug", ignoreCase = true)) {
                         chosenAsset = asset
                         break
@@ -134,6 +141,17 @@ object AppUpdateManager {
                 return@withContext Result.failure(IOException("No APK asset found in release $tagName."))
             }
 
+            // Re-scan for SHA256SUMS.txt if loop broke early on APK match
+            if (checksumsUrl == null) {
+                for (i in 0 until assets.length()) {
+                    val asset = assets.getJSONObject(i)
+                    if (asset.optString("name", "").equals("SHA256SUMS.txt", ignoreCase = true)) {
+                        checksumsUrl = asset.optString("browser_download_url", "").takeIf { it.isNotBlank() }
+                        break
+                    }
+                }
+            }
+
             val apkUrl = chosenAsset.optString("browser_download_url", "")
             val apkFileName = chosenAsset.optString("name", "DASMO_Keyboard_update.apk")
             val apkSize = chosenAsset.optLong("size", 0L)
@@ -141,6 +159,8 @@ object AppUpdateManager {
             if (apkUrl.isBlank()) {
                 return@withContext Result.failure(IOException("Invalid APK download URL in release."))
             }
+
+            val expectedSha256 = checksumsUrl?.let { fetchExpectedSha256(it, apkFileName) }
 
             Result.success(
                 ReleaseInfo(
@@ -151,7 +171,8 @@ object AppUpdateManager {
                     apkUrl = apkUrl,
                     apkFileName = apkFileName,
                     apkSize = apkSize,
-                    isNewer = isNewer
+                    isNewer = isNewer,
+                    expectedSha256 = expectedSha256
                 )
             )
         } catch (e: Exception) {
@@ -190,7 +211,7 @@ object AppUpdateManager {
             val safeFileName = fileName.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "DASMO_Keyboard_update.apk" }
             targetFile = File(updatesDir, safeFileName)
 
-            connection = openConnectionWithRedirects(downloadUrl)
+            connection = openConnectionWithRedirects(downloadUrl, readTimeoutMs = 30_000)
             val responseCode = connection.responseCode
             if (responseCode != HttpURLConnection.HTTP_OK) {
                 return@withContext Result.failure(
@@ -198,7 +219,11 @@ object AppUpdateManager {
                 )
             }
 
-            val totalBytes = connection.contentLength.toLong()
+            val totalBytes = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                connection.contentLengthLong
+            } else {
+                connection.contentLength.toLong()
+            }
             inputStream = connection.inputStream
             outputStream = FileOutputStream(targetFile)
 
@@ -247,11 +272,15 @@ object AppUpdateManager {
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             if (!context.packageManager.canRequestPackageInstalls()) {
-                val intent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES).apply {
-                    data = "package:${context.packageName}".toUri()
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                try {
+                    val intent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES).apply {
+                        data = "package:${context.packageName}".toUri()
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    context.startActivity(intent)
+                } catch (e: ActivityNotFoundException) {
+                    Log.w(TAG, "ACTION_MANAGE_UNKNOWN_APP_SOURCES not supported", e)
                 }
-                context.startActivity(intent)
                 Toast.makeText(context, R.string.update_permission_required, Toast.LENGTH_LONG).show()
                 return false
             }
@@ -347,11 +376,15 @@ object AppUpdateManager {
                 .setTitle(R.string.update_permission_dialog_title)
                 .setMessage(R.string.update_permission_dialog_msg)
                 .setPositiveButton(R.string.update_settings_button) { _, _ ->
-                    val intent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES).apply {
-                        data = "package:${activity.packageName}".toUri()
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    try {
+                        val intent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES).apply {
+                            data = "package:${activity.packageName}".toUri()
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        activity.startActivity(intent)
+                    } catch (e: ActivityNotFoundException) {
+                        Log.w(TAG, "ACTION_MANAGE_UNKNOWN_APP_SOURCES not supported", e)
                     }
-                    activity.startActivity(intent)
                     // Also start download so when user returns it's ready to install
                     startDownloadFlow(activity, releaseInfo)
                 }
@@ -431,6 +464,21 @@ object AppUpdateManager {
             }
 
             downloadResult.onSuccess { apkFile ->
+                val expectedHash = releaseInfo.expectedSha256
+                if (!expectedHash.isNullOrBlank()) {
+                    val actualHash = withContext(Dispatchers.IO) { computeSha256(apkFile) }
+                    if (!actualHash.equals(expectedHash, ignoreCase = true)) {
+                        apkFile.delete()
+                        if (!activity.isFinishing && !activity.isDestroyed) {
+                            AlertDialog.Builder(activity)
+                                .setTitle(R.string.check_for_updates)
+                                .setMessage(activity.getString(R.string.update_download_failed, "SHA-256 checksum mismatch"))
+                                .setPositiveButton(android.R.string.ok, null)
+                                .show()
+                        }
+                        return@onSuccess
+                    }
+                }
                 if (!activity.isFinishing && !activity.isDestroyed) {
                     installApk(activity, apkFile)
                 }
@@ -446,15 +494,64 @@ object AppUpdateManager {
         }
     }
 
-    private fun openConnectionWithRedirects(initialUrl: String, timeoutMs: Int = 15000): HttpURLConnection {
+    internal fun parseSha256ForAsset(checksumText: String, targetFileName: String): String? {
+        checksumText.lineSequence().forEach { line ->
+            val parts = line.trim().split(Regex("\\s+"), limit = 2)
+            if (parts.size == 2) {
+                val hash = parts[0].trim()
+                val fileName = parts[1].trim().trimStart('*')
+                if (fileName.equals(targetFileName, ignoreCase = true) && hash.length == 64) {
+                    return hash.lowercase(Locale.US)
+                }
+            }
+        }
+        return null
+    }
+
+    private fun fetchExpectedSha256(checksumsUrl: String, targetFileName: String): String? {
+        var connection: HttpURLConnection? = null
+        return try {
+            connection = openConnectionWithRedirects(checksumsUrl, timeoutMs = 10_000, readTimeoutMs = 10_000)
+            if (connection.responseCode != HttpURLConnection.HTTP_OK) return null
+            val body = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            parseSha256ForAsset(body, targetFileName)
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not fetch SHA256SUMS.txt; skipping checksum check", e)
+            null
+        } finally {
+            connection?.disconnect()
+        }
+    }
+
+    private fun computeSha256(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(16 * 1024)
+        FileInputStream(file).use { input ->
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                digest.update(buf, 0, n)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    private fun openConnectionWithRedirects(
+        initialUrl: String,
+        timeoutMs: Int = 15000,
+        readTimeoutMs: Int = timeoutMs
+    ): HttpURLConnection {
         var urlStr = initialUrl
         var redirects = 0
         while (redirects < 6) {
             val url = URL(urlStr)
+            if (!url.protocol.equals("https", ignoreCase = true)) {
+                throw IOException("Refusing insecure URL protocol: ${url.protocol}")
+            }
             val connection = url.openConnection() as HttpURLConnection
             connection.instanceFollowRedirects = true
             connection.connectTimeout = timeoutMs
-            connection.readTimeout = timeoutMs
+            connection.readTimeout = readTimeoutMs
             connection.setRequestProperty("User-Agent", "DASMO-Keyboard/${BuildConfig.VERSION_NAME}")
 
             val code = connection.responseCode

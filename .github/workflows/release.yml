@@ -1,13 +1,32 @@
-name: Build & Publish Release
+name: Intelligent Build & Release
 
 on:
   push:
     tags:
       - 'v*'
+    branches:
+      - main
+    paths:
+      - 'app/**'
+      - 'scripts/**'
+      - 'gradle/**'
+      - 'build.gradle.kts'
+      - 'settings.gradle.kts'
   workflow_dispatch:
     inputs:
+      bump:
+        description: 'Semantic version bump strategy (auto analyzes Conventional Commits)'
+        required: false
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - patch
+          - minor
+          - major
+          - none
       release_tag:
-        description: 'Release tag to publish (leave empty to use v<versionName> from app/build.gradle.kts)'
+        description: 'Optional explicit tag override (e.g. v4.5.0)'
         required: false
         type: string
       publish_release:
@@ -29,36 +48,290 @@ env:
   TINYASR_PLATFORM: '21'
 
 jobs:
-  release:
+  plan:
+    name: Plan Version & Changelog
     runs-on: ubuntu-latest
-
+    outputs:
+      should_release: ${{ steps.planner.outputs.should_release }}
+      release_tag: ${{ steps.planner.outputs.release_tag }}
+      version_name: ${{ steps.planner.outputs.version_name }}
+      version_code: ${{ steps.planner.outputs.version_code }}
+      bump_reason: ${{ steps.planner.outputs.bump_reason }}
+      release_notes: ${{ steps.planner.outputs.release_notes }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - name: Resolve version and release tag
-        id: meta
+      - id: planner
+        name: Compute semantic version and categorized release notes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_BUMP: ${{ inputs.bump }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          INPUT_PUBLISH: ${{ inputs.publish_release }}
         run: |
-          VERSION_NAME=$(grep -oP 'versionName\s*=\s*"\K[^"]+' app/build.gradle.kts | head -n1)
-          VERSION_CODE=$(grep -oP 'versionCode\s*=\s*\K[0-9]+' app/build.gradle.kts | head -n1)
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.release_tag }}"
-            [ -z "$TAG" ] && TAG="v${VERSION_NAME}"
-            PUBLISH="${{ inputs.publish_release }}"
-          else
-            TAG="${GITHUB_REF_NAME}"
-            PUBLISH="true"
-            if [ "$TAG" != "v${VERSION_NAME}" ]; then
-              echo "::warning::Tag ${TAG} does not match app/build.gradle.kts versionName (v${VERSION_NAME})."
-            fi
+          python3 - <<'PY'
+          import os, pathlib, re, subprocess
+
+          def git(*args):
+              r = subprocess.run(["git", *args], capture_output=True, text=True)
+              return r.stdout.strip() if r.returncode == 0 else ""
+
+          def parse_semver(s):
+              s = s.strip().lstrip("vV")
+              m = re.match(r"^(\d+)\.(\d+)\.(\d+)", s)
+              if not m:
+                  return None
+              return tuple(int(x) for x in m.groups())
+
+          def write_out(k, v):
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+                  if "\n" in v:
+                      f.write(f"{k}<<EOF_PLAN_{k}\n{v}\nEOF_PLAN_{k}\n")
+                  else:
+                      f.write(f"{k}={v}\n")
+
+          gradle_text = pathlib.Path("app/build.gradle.kts").read_text(encoding="utf-8")
+          m_name = re.search(r'versionName\s*=\s*overrideVersionName\s*\?:\s*"([^"]+)"', gradle_text) or \
+                   re.search(r'versionName\s*=\s*"([^"]+)"', gradle_text)
+          m_code = re.search(r'versionCode\s*=\s*overrideVersionCode\s*\?:\s*(\d+)', gradle_text) or \
+                   re.search(r'versionCode\s*=\s*(\d+)', gradle_text)
+          base_name = m_name.group(1) if m_name else "4.4.0"
+          base_code = int(m_code.group(1)) if m_code else 4400
+
+          event_name = os.environ.get("EVENT_NAME", "")
+          ref_type = os.environ.get("REF_TYPE", "")
+          ref_name = os.environ.get("REF_NAME", "")
+          input_bump = os.environ.get("INPUT_BUMP", "auto") or "auto"
+          input_tag = (os.environ.get("INPUT_TAG", "") or "").strip()
+          input_publish = (os.environ.get("INPUT_PUBLISH", "true") or "true").lower() == "true"
+
+          head_msg = git("log", "-1", "--pretty=%B")
+          head_subject = head_msg.splitlines()[0] if head_msg else ""
+
+          tags = []
+          for t in git("tag", "--list", "v*").splitlines():
+              sv = parse_semver(t)
+              if sv:
+                  tags.append((sv, t))
+          tags.sort(key=lambda x: x[0])
+          latest_sv, latest_tag = tags[-1] if tags else ((0, 0, 0), "")
+          base_sv = parse_semver(base_name) or (4, 4, 0)
+
+          should_release = True
+          bump_reason = ""
+          target_name = base_name
+          target_code = base_code
+          target_tag = f"v{base_name}"
+          notes_range = f"{latest_tag}..HEAD" if latest_tag else "HEAD~10..HEAD"
+
+          if event_name == "push" and ref_type == "tag":
+              target_tag = ref_name
+              sv = parse_semver(ref_name)
+              if sv:
+                  target_name = ".".join(str(x) for x in sv)
+                  target_code = max(base_code, sv[0]*1000 + sv[1]*100 + sv[2]*10)
+              bump_reason = f"Explicit tag push ({target_tag})"
+              # Previous tag before this tag for changelog
+              prev = [t for _, t in tags if t != target_tag]
+              notes_range = f"{prev[-1]}..{target_tag}" if prev else f"{target_tag}"
+          elif event_name == "push" and ref_type == "branch":
+              skip_prefixes = ("docs:", "ci:", "test:", "style:", "chore(docs):", "chore(ci):", "chore(test):")
+              if "[skip release]" in head_msg.lower() or head_subject.lower().startswith(skip_prefixes):
+                  should_release = False
+                  bump_reason = f"Skipped non-shipping commit: {head_subject}"
+              elif base_sv > latest_sv:
+                  target_name = base_name
+                  target_code = base_code
+                  target_tag = f"v{target_name}"
+                  bump_reason = f"Using bumped Gradle version ({target_tag})"
+              else:
+                  commits = git("log", f"{latest_tag}..HEAD", "--pretty=%s").splitlines() if latest_tag else [head_subject]
+                  if not commits:
+                      should_release = False
+                      bump_reason = "No new commits since latest tag"
+                  else:
+                      all_msgs = git("log", f"{latest_tag}..HEAD", "--pretty=%B") if latest_tag else head_msg
+                      if "BREAKING CHANGE" in all_msgs or any(re.match(r"^[a-z]+(\([^)]+\))?!:", c) for c in commits):
+                          maj, min_, pat = latest_sv[0] + 1, 0, 0
+                          bump_reason = "Auto major bump (BREAKING CHANGE)"
+                      elif any(re.match(r"^feat(\([^)]+\))?:", c) for c in commits):
+                          maj, min_, pat = latest_sv[0], latest_sv[1] + 1, 0
+                          bump_reason = "Auto minor bump (feat commit)"
+                      else:
+                          maj, min_, pat = latest_sv[0], latest_sv[1], latest_sv[2] + 1
+                          bump_reason = "Auto patch bump (fix/improvement commit)"
+                      target_name = f"{maj}.{min_}.{pat}"
+                      target_tag = f"v{target_name}"
+                      latest_code_est = latest_sv[0]*1000 + latest_sv[1]*100 + latest_sv[2]*10
+                      target_code = max(base_code, latest_code_est, maj*1000 + min_*100 + pat*10)
+                      if target_code <= max(base_code, latest_code_est) and (maj, min_, pat) > latest_sv:
+                          target_code = max(base_code, latest_code_est) + 10
+          else:
+              # workflow_dispatch
+              should_release = input_publish
+              if input_tag:
+                  target_tag = input_tag if input_tag.startswith("v") else f"v{input_tag}"
+                  sv = parse_semver(target_tag)
+                  if sv:
+                      target_name = ".".join(str(x) for x in sv)
+                      target_code = max(base_code, sv[0]*1000 + sv[1]*100 + sv[2]*10)
+                  bump_reason = f"Manual tag override ({target_tag})"
+              elif input_bump in ("major", "minor", "patch"):
+                  ref_sv = max(base_sv, latest_sv)
+                  if input_bump == "major":
+                      maj, min_, pat = ref_sv[0] + 1, 0, 0
+                  elif input_bump == "minor":
+                      maj, min_, pat = ref_sv[0], ref_sv[1] + 1, 0
+                  else:
+                      maj, min_, pat = ref_sv[0], ref_sv[1], ref_sv[2] + 1
+                  target_name = f"{maj}.{min_}.{pat}"
+                  target_tag = f"v{target_name}"
+                  target_code = max(base_code + 10, maj*1000 + min_*100 + pat*10)
+                  bump_reason = f"Manual {input_bump} bump ({target_tag})"
+              elif input_bump == "none":
+                  target_name = base_name
+                  target_code = base_code
+                  target_tag = f"v{target_name}"
+                  bump_reason = "Manual build without bump"
+              else:
+                  if base_sv > latest_sv:
+                      target_name, target_code, target_tag = base_name, base_code, f"v{base_name}"
+                      bump_reason = f"Manual auto (using Gradle {target_tag})"
+                  else:
+                      maj, min_, pat = latest_sv[0], latest_sv[1], latest_sv[2] + 1
+                      target_name = f"{maj}.{min_}.{pat}"
+                      target_tag = f"v{target_name}"
+                      target_code = max(base_code + 10, maj*1000 + min_*100 + pat*10)
+                      bump_reason = f"Manual auto patch bump ({target_tag})"
+
+          # Build clean categorized changelog
+          raw_commits = git("log", notes_range, "--pretty=- %s (%h)").splitlines()
+          feats, fixes, perfs, others = [], [], [], []
+          for line in raw_commits:
+              low = line.lower()
+              if low.startswith("- feat"):
+                  feats.append(line)
+              elif low.startswith("- fix"):
+                  fixes.append(line)
+              elif low.startswith("- perf") or low.startswith("- refactor"):
+                  perfs.append(line)
+              elif not low.startswith("- chore(release)"):
+                  others.append(line)
+
+          notes = [
+              f"### DASMO Keyboard {target_tag}",
+              "",
+              "- **In-App Update Ready**: Update directly inside **Settings → About → Check for Updates**.",
+              "- **On-Device Telegram TinyASR**: Offline Bengali speech-to-text (`bn.tzf` + `silero_vad.onnx` + `tinypar.tpar`) with Google STT fallback.",
+              "- **Bangla ↔ Benglish**: Auto-converts on Spacebar.",
+              ""
+          ]
+          if feats:
+              notes += ["#### Features", *feats, ""]
+          if fixes:
+              notes += ["#### Bug Fixes", *fixes, ""]
+          if perfs:
+              notes += ["#### Performance & Improvements", *perfs, ""]
+          if others:
+              notes += ["#### Other Changes", *others, ""]
+
+          release_notes = "\n".join(notes).strip()
+
+          write_out("should_release", "true" if should_release else "false")
+          write_out("release_tag", target_tag)
+          write_out("version_name", target_name)
+          write_out("version_code", str(target_code))
+          write_out("bump_reason", bump_reason)
+          write_out("release_notes", release_notes)
+
+          print(f"should_release={should_release}")
+          print(f"release_tag={target_tag}")
+          print(f"version_name={target_name}")
+          print(f"version_code={target_code}")
+          print(f"bump_reason={bump_reason}")
+          PY
+
+  verify:
+    name: Verify XML, Native & Tests
+    needs: plan
+    if: needs.plan.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Validate XML resources
+        run: |
+          python3 -c '
+          import pathlib, sys, xml.etree.ElementTree as ET
+          errors = []
+          for p in pathlib.Path("app/src").rglob("*.xml"):
+              try:
+                  ET.parse(p)
+              except ET.ParseError as e:
+                  errors.append(f"{p}: {e}")
+          if errors:
+              print("\n".join(errors), file=sys.stderr)
+              sys.exit(1)
+          print("All XML files validated cleanly.")
+          '
+
+      - name: Ensure Android NDK ${{ env.NDK_VERSION }}
+        run: |
+          NDK_DIR="${ANDROID_HOME}/ndk/${NDK_VERSION}"
+          if [ ! -d "$NDK_DIR" ]; then
+            yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --install "ndk;${NDK_VERSION}" >/dev/null
           fi
-          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
-          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
-          echo "release_tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "publish=${PUBLISH}" >> "$GITHUB_OUTPUT"
-          echo "Building DASMO Keyboard ${TAG} (versionName=${VERSION_NAME}, versionCode=${VERSION_CODE}, publish=${PUBLISH})"
+          echo "NDK_DIR=${NDK_DIR}" >> "$GITHUB_ENV"
+
+      - name: Strict clang syntax check on tinyasr_jni.c
+        run: |
+          "${NDK_DIR}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android21-clang" \
+            -fsyntax-only -std=c11 -Wall -Wextra -Werror \
+            -Iapp/src/main/jni/tinyasr/include \
+            app/src/main/jni/tinyasr/tinyasr_jni.c
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v6
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Run unit tests
+        run: |
+          chmod +x gradlew
+          ./gradlew testDebugUnitTest \
+            --tests "helium314.keyboard.VoiceTranslateTest" \
+            --tests "helium314.keyboard.AppUpdateTest" \
+            --tests "helium314.keyboard.TinyAsrTest"
+
+      - name: Upload failure reports
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: verify-failure-reports
+          path: '*/build/reports'
+
+  build-and-publish:
+    name: Build & Publish Release
+    needs: [ plan, verify ]
+    if: needs.plan.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      apk_name: ${{ steps.collect.outputs.apk_name }}
+      apk_size: ${{ steps.collect.outputs.apk_size }}
+      apk_sha256: ${{ steps.collect.outputs.apk_sha256 }}
+      signing_mode: ${{ steps.signing.outputs.signing_mode }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - name: Set up JDK 21
         uses: actions/setup-java@v6
@@ -70,11 +343,9 @@ jobs:
         run: |
           NDK_DIR="${ANDROID_HOME}/ndk/${NDK_VERSION}"
           if [ ! -d "$NDK_DIR" ]; then
-            echo "Installing Android NDK ${NDK_VERSION}..."
             yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --install "ndk;${NDK_VERSION}" >/dev/null
           fi
           echo "ANDROID_NDK_HOME=${NDK_DIR}" >> "$GITHUB_ENV"
-          ls -d "$NDK_DIR"
 
       - name: Set up Rust toolchain for Android targets
         uses: dtolnay/rust-toolchain@stable
@@ -100,13 +371,6 @@ jobs:
           chmod +x scripts/build-tinyasr-android.sh
           TINYASR_COMMIT="${TINYASR_COMMIT}" ANDROID_PLATFORM="${TINYASR_PLATFORM}" bash scripts/build-tinyasr-android.sh
 
-      - name: Verify TinyASR static libraries exist
-        run: |
-          for abi in arm64-v8a armeabi-v7a x86 x86_64; do
-            test -f "app/src/main/jni/tinyasr/libs/${abi}/libtinyasr.a"
-            ls -lh "app/src/main/jni/tinyasr/libs/${abi}/libtinyasr.a"
-          done
-
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v6
 
@@ -119,46 +383,46 @@ jobs:
           if [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
             echo "$DEBUG_KEYSTORE_BASE64" | base64 --decode > "${RUNNER_TEMP}/debug.keystore"
             echo "DEBUG_KEYSTORE_FILE=${RUNNER_TEMP}/debug.keystore" >> "$GITHUB_ENV"
-            echo "Using persistent DEBUG_KEYSTORE_BASE64 secret for seamless in-app upgrades."
+            DEBUG_MODE="persistent-debug"
           else
-            echo "::warning::DEBUG_KEYSTORE_BASE64 secret is not configured. Using runner-generated debug keystore (configure DEBUG_KEYSTORE_BASE64 so future in-app updates never hit signature conflicts)."
+            echo "::warning::DEBUG_KEYSTORE_BASE64 secret is not configured. Using runner-generated debug keystore (configure DEBUG_KEYSTORE_BASE64 so future in-app updates install cleanly in-place)."
+            DEBUG_MODE="ephemeral-debug"
           fi
 
           if [ -n "$RELEASE_KEYSTORE_BASE64" ]; then
             echo "$RELEASE_KEYSTORE_BASE64" | base64 --decode > "${RUNNER_TEMP}/release.keystore"
             echo "KEYSTORE_FILE=${RUNNER_TEMP}/release.keystore" >> "$GITHUB_ENV"
             echo "has_release_key=true" >> "$GITHUB_OUTPUT"
-            echo "Using RELEASE_KEYSTORE_BASE64 secret to build signed release APK."
+            echo "signing_mode=${DEBUG_MODE}+release" >> "$GITHUB_OUTPUT"
           else
             echo "has_release_key=false" >> "$GITHUB_OUTPUT"
+            echo "signing_mode=${DEBUG_MODE}" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Grant execute permission for gradlew
-        run: chmod +x gradlew
-
-      - name: Run unit tests
-        run: |
-          ./gradlew testDebugUnitTest \
-            --tests "helium314.keyboard.VoiceTranslateTest" \
-            --tests "helium314.keyboard.AppUpdateTest" \
-            --tests "helium314.keyboard.TinyAsrTest"
-
-      - name: Build debug APK (in-app updater compatible)
+      - name: Build debug APK
         env:
           DEBUG_KEYSTORE_PASSWORD: ${{ secrets.DEBUG_KEYSTORE_PASSWORD }}
           DEBUG_KEY_ALIAS: ${{ secrets.DEBUG_KEY_ALIAS }}
           DEBUG_KEY_PASSWORD: ${{ secrets.DEBUG_KEY_PASSWORD }}
-        run: ./gradlew assembleDebug
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug \
+            -PoverrideVersionName="${{ needs.plan.outputs.version_name }}" \
+            -PoverrideVersionCode="${{ needs.plan.outputs.version_code }}"
 
-      - name: Build signed release APK (when release keystore secret is configured)
+      - name: Build signed release APK (when release secret is configured)
         if: steps.signing.outputs.has_release_key == 'true'
         env:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: ./gradlew assembleRelease
+        run: |
+          ./gradlew assembleRelease \
+            -PoverrideVersionName="${{ needs.plan.outputs.version_name }}" \
+            -PoverrideVersionCode="${{ needs.plan.outputs.version_code }}"
 
-      - name: Collect APKs, verify TinyASR JNI, and generate SHA-256 checksums
+      - name: Sanity gates (4 ABIs, 16KB ELF alignment, apksigner, SHA-256)
+        id: collect
         run: |
           rm -rf dist && mkdir -p dist
           cp app/build/outputs/apk/debug/*-debug*.apk dist/
@@ -167,39 +431,59 @@ jobs:
           fi
 
           DEBUG_APK=$(ls dist/*-debug*.apk | head -n1)
-          echo "Verifying libtinyasr_jni.so inside ${DEBUG_APK}:"
+          APK_NAME=$(basename "$DEBUG_APK")
+          APK_SIZE=$(stat -c%s "$DEBUG_APK")
+
+          echo "==> Checking TinyASR JNI inside ${APK_NAME}:"
           for abi in arm64-v8a armeabi-v7a x86 x86_64; do
             unzip -l "$DEBUG_APK" | grep "lib/${abi}/libtinyasr_jni.so"
           done
 
+          echo "==> Checking 16 KB ELF LOAD alignment on 64-bit TinyASR libraries:"
+          READELF="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          mkdir -p /tmp/so_check
+          unzip -o "$DEBUG_APK" "lib/arm64-v8a/libtinyasr_jni.so" "lib/x86_64/libtinyasr_jni.so" -d /tmp/so_check >/dev/null
+          for abi in arm64-v8a x86_64; do
+            ALIGNS=$("$READELF" -l -W "/tmp/so_check/lib/${abi}/libtinyasr_jni.so" | awk '/LOAD/{print $NF}')
+            echo "  ${abi} LOAD aligns: $(echo $ALIGNS | tr '\n' ' ')"
+            for a in $ALIGNS; do
+              VAL=$((a))
+              if [ "$VAL" -lt 16384 ]; then
+                echo "ERROR: ${abi} libtinyasr_jni.so LOAD alignment ${a} is < 16 KB (16384)!"
+                exit 1
+              fi
+            done
+          done
+
+          echo "==> Verifying APK signature with apksigner:"
+          APKSIGNER=$(find "${ANDROID_HOME}/build-tools" -name apksigner | sort -V | tail -n1)
+          "$APKSIGNER" verify --print-certs "$DEBUG_APK" | head -n 10
+
           cd dist
           sha256sum *.apk > SHA256SUMS.txt
           cat SHA256SUMS.txt
-          ls -lh
+          APK_SHA=$(awk -v f="$APK_NAME" '$2==f{print $1}' SHA256SUMS.txt)
+          echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
+          echo "apk_size=${APK_SIZE}" >> "$GITHUB_OUTPUT"
+          echo "apk_sha256=${APK_SHA}" >> "$GITHUB_OUTPUT"
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: DASMO-Keyboard-${{ steps.meta.outputs.release_tag }}
+          name: DASMO-Keyboard-${{ needs.plan.outputs.release_tag }}
           path: dist/*
 
       - name: Publish GitHub Release
-        if: steps.meta.outputs.publish == 'true'
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: ${{ steps.meta.outputs.release_tag }}
-          name: DASMO Keyboard ${{ steps.meta.outputs.release_tag }}
+          tag_name: ${{ needs.plan.outputs.release_tag }}
+          target_commitish: ${{ github.sha }}
+          name: DASMO Keyboard ${{ needs.plan.outputs.release_tag }}
+          body: ${{ needs.plan.outputs.release_notes }}
           files: dist/*
-          generate_release_notes: true
           make_latest: 'true'
           draft: false
           prerelease: false
-          body: |
-            ### DASMO Keyboard ${{ steps.meta.outputs.release_tag }}
-
-            - **Automatic In-App Update Ready**: Existing users can update directly from **Settings → About → Check for Updates**.
-            - **Telegram TinyASR On-Device Speech-to-Text**: Offline Bengali voice recognition (`bn.tzf` + `silero_vad.onnx` + `tinypar.tpar`) powered by Telegram's quantized INT4 Zipformer engine, with Google Speech Recognition fallback.
-            - **Bangla ↔ Benglish Typing**: Auto-converts on Spacebar with zero extra taps.
 
       - name: Upload failure reports
         if: failure()
@@ -207,3 +491,71 @@ jobs:
         with:
           name: release-failure-reports
           path: '*/build/reports'
+
+  post-release-verify:
+    name: Verify Live Updater Endpoint
+    needs: [ plan, build-and-publish ]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Confirm /releases/latest matches published release
+        env:
+          EXPECTED_TAG: ${{ needs.plan.outputs.release_tag }}
+          EXPECTED_APK: ${{ needs.build-and-publish.outputs.apk_name }}
+          EXPECTED_SIZE: ${{ needs.build-and-publish.outputs.apk_size }}
+          EXPECTED_SHA: ${{ needs.build-and-publish.outputs.apk_sha256 }}
+          BUMP_REASON: ${{ needs.plan.outputs.bump_reason }}
+          SIGNING_MODE: ${{ needs.build-and-publish.outputs.signing_mode }}
+          VERSION_CODE: ${{ needs.plan.outputs.version_code }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys, time, urllib.request
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          expected_tag = os.environ["EXPECTED_TAG"]
+          expected_apk = os.environ["EXPECTED_APK"]
+          expected_size = int(os.environ["EXPECTED_SIZE"])
+          url = f"https://api.github.com/repos/{repo}/releases/latest"
+
+          last_err = None
+          data = None
+          for attempt in range(1, 6):
+              try:
+                  req = urllib.request.Request(url, headers={"Accept": "application/vnd.github.v3+json", "User-Agent": "DASMO-CI"})
+                  with urllib.request.urlopen(req, timeout=15) as r:
+                      data = json.loads(r.read().decode("utf-8"))
+                  if data.get("tag_name") == expected_tag:
+                      break
+                  last_err = f"Expected tag {expected_tag}, got {data.get('tag_name')}"
+              except Exception as e:
+                  last_err = str(e)
+              print(f"Attempt {attempt}: {last_err}; retrying in 3s...")
+              time.sleep(3)
+
+          if not data or data.get("tag_name") != expected_tag:
+              print(f"ERROR: /releases/latest verification failed: {last_err}", file=sys.stderr)
+              sys.exit(1)
+
+          assets = {a["name"]: a["size"] for a in data.get("assets", [])}
+          if expected_apk not in assets or assets[expected_apk] != expected_size:
+              print(f"ERROR: Asset mismatch: {assets}", file=sys.stderr)
+              sys.exit(1)
+
+          size_mb = expected_size / (1024 * 1024)
+          summary = "\n".join([
+              f"## Release Verified: `{expected_tag}`",
+              "",
+              "| Field | Value |",
+              "| --- | --- |",
+              f"| Version | `{expected_tag}` (`versionCode: {os.environ['VERSION_CODE']}`) |",
+              f"| Bump Reason | {os.environ['BUMP_REASON']} |",
+              f"| APK | `{expected_apk}` ({size_mb:.2f} MB) |",
+              f"| SHA-256 | `{os.environ['EXPECTED_SHA']}` |",
+              f"| Signing | `{os.environ['SIGNING_MODE']}` |",
+              f"| TinyASR 4-ABI + 16 KB Align | Verified |",
+              f"| In-App Updater Endpoint | Verified (`{url}`) |",
+              f"| Release URL | {data.get('html_url', '')} |",
+          ])
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write(summary + "\n")
+          print(summary)
+          PY

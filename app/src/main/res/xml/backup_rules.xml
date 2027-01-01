@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <!-- Exclude large downloadable TinyASR models (25 MB Android Auto Backup limit) -->
+    <exclude domain="file" path="tinyasr/" />
+</full-backup-content>

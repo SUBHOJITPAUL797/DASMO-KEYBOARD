@@ -19,6 +19,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.tooling.preview.Preview
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.lifecycleScope
 import helium314.keyboard.keyboard.KeyboardLayoutSet
 import helium314.keyboard.keyboard.KeyboardSwitcher
 import helium314.keyboard.latin.AudioAndHapticFeedbackManager
@@ -336,7 +338,8 @@ fun createPreferencesSettings(context: Context) = listOf(
                         .create()
                     dialog.show()
 
-                    downloadJob = scope.launch {
+                    val downloadScope = (activity as? LifecycleOwner)?.lifecycleScope ?: scope
+                    downloadJob = downloadScope.launch {
                         val result = TinyAsrModelManager.downloadModels(activity) { progress ->
                             if (!activity.isFinishing && !activity.isDestroyed) {
                                 progressBar.progress = progress.percent
