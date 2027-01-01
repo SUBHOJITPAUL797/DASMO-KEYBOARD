@@ -61,7 +61,7 @@ class VoiceTranslateManager(private val latinIME: LatinIME) : SpeechRecognitionM
     private var activeDownloadDialog: AlertDialog? = null
     private var debounceJob: Job? = null
 
-    private fun shouldUseTinyAsr(): Boolean {
+    fun shouldUseTinyAsr(): Boolean {
         val selected = prefs.getString(Settings.PREF_VOICE_ENGINE, Defaults.PREF_VOICE_ENGINE)
         return selected != ENGINE_GOOGLE && TinyAsrNative.isLibraryLoaded
     }
@@ -82,6 +82,7 @@ class VoiceTranslateManager(private val latinIME: LatinIME) : SpeechRecognitionM
 
     private var cachedSourceText: String = ""
     private var cachedTranslatedText: String = ""
+    private var lastTinyAsrDetectedLang: String? = null
     private var resetStatusRunnable: Runnable? = null
     private var suppressSelfChangeUntilMs: Long = 0L
 
@@ -106,6 +107,19 @@ class VoiceTranslateManager(private val latinIME: LatinIME) : SpeechRecognitionM
         } else {
             open()
         }
+    }
+
+    /**
+     * Entry point for the main toolbar/keyboard Mic button (KeyCode.VOICE_INPUT).
+     * Opens the clean voice strip and immediately starts on-device TinyASR recognition
+     * (or toggles listening off if already recording).
+     */
+    fun openAndStartVoice() {
+        if (latinIME.isCurrentFieldPassword) return
+        if (!isActive) {
+            open()
+        }
+        toggleMic()
     }
 
     fun open() {
@@ -260,21 +274,32 @@ class VoiceTranslateManager(private val latinIME: LatinIME) : SpeechRecognitionM
         debounceJob?.cancel()
 
         if (!forceGoogleFallback && shouldUseTinyAsr()) {
-            if (!TinyAsrModelManager.isModelReady(context)) {
-                promptTinyAsrModelDownload()
+            val preferredLang = prefs.getString(Settings.PREF_TINYASR_VOICE_LANG, Defaults.PREF_TINYASR_VOICE_LANG) ?: "auto"
+            val targetPack = if (preferredLang == "auto") TinyAsrModelManager.CODE_BN else preferredLang
+            val isReady = if (preferredLang == "auto") {
+                TinyAsrModelManager.isModelReady(context)
+            } else {
+                TinyAsrModelManager.isLanguageReady(context, preferredLang)
+            }
+            if (!isReady) {
+                promptTinyAsrModelDownload(targetPack)
                 return
             }
             speechRecognizer?.stopListening()
             val recognizer = tinyAsrRecognizer ?: TinyAsrSpeechRecognizer(context, this).also {
                 tinyAsrRecognizer = it
             }
+            lastTinyAsrDetectedLang = null
+            recognizer.onLanguageDetected = { lang ->
+                lastTinyAsrDetectedLang = lang
+            }
             barView?.setListeningState(true)
             barView?.setStatusText(context.getString(R.string.voice_translate_status_listening))
-            // TinyASR model pack `bn.tzf` always recognizes Bengali speech (1 language per session)
-            recognizer.startListening("bn")
+            recognizer.startListening(preferredLang)
             return
         }
 
+        lastTinyAsrDetectedLang = null
         tinyAsrRecognizer?.cancel()
         if (speechRecognizer == null) {
             speechRecognizer = SpeechRecognitionManager(context, this)
@@ -284,20 +309,26 @@ class VoiceTranslateManager(private val latinIME: LatinIME) : SpeechRecognitionM
         speechRecognizer?.startListening(currentPair.sourceCode)
     }
 
-    private fun promptTinyAsrModelDownload() {
+    private fun promptTinyAsrModelDownload(langCode: String = TinyAsrModelManager.CODE_BN) {
         val windowToken = latinIME.window?.window?.attributes?.token
             ?: latinIME.suggestionStripView?.windowToken
         if (windowToken == null) {
-            startTinyAsrDownload()
+            startTinyAsrDownload(langCode)
             return
         }
         try { activeDownloadDialog?.dismiss() } catch (_: Exception) {}
+        val packLabel = TinyAsrModelManager.LANGUAGE_PACKS[langCode]?.displayLabel ?: "Bengali"
+        val dialogMsg = if (langCode == TinyAsrModelManager.CODE_BN) {
+            context.getString(R.string.tinyasr_download_dialog_msg)
+        } else {
+            "Download Telegram's TinyASR $packLabel on-device speech model once for fast, private, offline voice typing."
+        }
         val dialog = AlertDialog.Builder(getPlatformDialogThemeContext(latinIME))
             .setTitle(R.string.tinyasr_download_dialog_title)
-            .setMessage(R.string.tinyasr_download_dialog_msg)
+            .setMessage(dialogMsg)
             .setPositiveButton(R.string.tinyasr_download_button) { di, _ ->
                 di.dismiss()
-                startTinyAsrDownload()
+                startTinyAsrDownload(langCode)
             }
             .setNeutralButton(R.string.tinyasr_use_google_button) { di, _ ->
                 di.dismiss()
@@ -316,13 +347,13 @@ class VoiceTranslateManager(private val latinIME: LatinIME) : SpeechRecognitionM
         dialog.show()
     }
 
-    private fun startTinyAsrDownload() {
+    private fun startTinyAsrDownload(langCode: String = TinyAsrModelManager.CODE_BN) {
         if (activeDownloadJob?.isActive == true) return
         barView?.setListeningState(false)
         barView?.setStatusText(context.getString(R.string.tinyasr_downloading_status, "TinyASR", 0))
 
         activeDownloadJob = scope.launch {
-            val result = TinyAsrModelManager.downloadModels(context) { progress ->
+            val result = TinyAsrModelManager.downloadLanguagePack(context, langCode, includeLid = true) { progress ->
                 if (isActive) {
                     barView?.setStatusText(
                         context.getString(R.string.tinyasr_downloading_status, progress.stageLabel, progress.percent)
@@ -647,6 +678,16 @@ class VoiceTranslateManager(private val latinIME: LatinIME) : SpeechRecognitionM
     }
 
     private fun translateAndCommitSpeech(speechText: String) {
+        // When TinyASR detected non-Bengali speech (e.g. English or Hindi), commit it directly verbatim
+        val detected = lastTinyAsrDetectedLang
+        lastTinyAsrDetectedLang = null
+        if (detected != null && detected != TinyAsrModelManager.CODE_BN) {
+            barView?.setStatusText("✓ [${detected.uppercase()}] $speechText")
+            commitSpeechText(speechText)
+            scheduleResetStatus(3000)
+            return
+        }
+
         val pair = currentPair
         if (pair.targetCode == "benglish") {
             scope.launch {

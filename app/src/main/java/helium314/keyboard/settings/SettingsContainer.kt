@@ -86,4 +86,6 @@ object SettingsWithoutKey {
     const val CUSTOM_FONT = "custom_font"
     const val CUSTOM_EMOJI_FONT = "custom_emoji_font"
     const val TINYASR_MODEL = "tinyasr_model"
+    const val TINYASR_MODEL_EN = "tinyasr_model_en"
+    const val TINYASR_MODEL_HI = "tinyasr_model_hi"
 }

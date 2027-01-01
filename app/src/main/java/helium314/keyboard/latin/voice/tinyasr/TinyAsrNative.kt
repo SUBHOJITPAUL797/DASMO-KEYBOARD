@@ -56,6 +56,21 @@ object TinyAsrNative {
         return nativeSessionFinish(sessionPtr)?.toString(Charsets.UTF_8)
     }
 
+    fun lidDetect(
+        lidPtr: Long,
+        pcm: FloatArray,
+        count: Int,
+        candidates: String
+    ): Pair<String, Float>? {
+        if (!isLibraryLoaded || lidPtr == 0L || count <= 0) return null
+        val raw = nativeLidDetect(lidPtr, pcm, count, candidates)?.toString(Charsets.UTF_8) ?: return null
+        val sep = raw.lastIndexOf(':')
+        if (sep <= 0 || sep >= raw.lastIndex) return null
+        val lang = raw.substring(0, sep)
+        val prob = raw.substring(sep + 1).toFloatOrNull() ?: return null
+        return lang to prob
+    }
+
     @JvmStatic external fun nativeVersion(): Int
     @JvmStatic external fun nativePinThreadToBigCores(): Int
     @JvmStatic external fun nativeLastError(): ByteArray?
@@ -78,4 +93,12 @@ object TinyAsrNative {
     @JvmStatic external fun nativeSessionPush(sessionPtr: Long, pcm: FloatArray, count: Int): ByteArray?
     @JvmStatic external fun nativeSessionFinish(sessionPtr: Long): ByteArray?
     @JvmStatic external fun nativeSessionFree(sessionPtr: Long)
+    @JvmStatic external fun nativeLidLoadFile(lidPath: String, vadPath: String?, threads: Int): Long
+    @JvmStatic external fun nativeLidFree(lidPtr: Long)
+    @JvmStatic external fun nativeLidDetect(
+        lidPtr: Long,
+        pcm: FloatArray,
+        count: Int,
+        candidates: String
+    ): ByteArray?
 }

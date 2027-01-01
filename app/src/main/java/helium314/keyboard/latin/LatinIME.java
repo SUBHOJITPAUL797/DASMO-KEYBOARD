@@ -1263,7 +1263,12 @@ public class LatinIME extends InputMethodService implements
             return;
         }
         if (KeyCode.VOICE_INPUT == event.getKeyCode()) {
-            mRichImm.switchToShortcutIme(this);
+            if (mVoiceTranslateManager != null && mVoiceTranslateManager.shouldUseTinyAsr()) {
+                mVoiceTranslateManager.openAndStartVoice();
+            } else {
+                mRichImm.switchToShortcutIme(this);
+            }
+            return;
         }
         InputTransaction completeInputTransaction =
                 mInputLogic.onCodeInput(mSettings.getCurrent(), event, mKeyboardSwitcher.getKeyboardCapsMode(), mHandler);

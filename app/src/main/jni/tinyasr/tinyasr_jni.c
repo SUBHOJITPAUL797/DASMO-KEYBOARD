@@ -11,6 +11,7 @@
 #include <time.h>
 
 #include "tinyasr.h"
+#include "tinylid.h"
 
 #define LOG_TAG "TinyAsrJNI"
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
@@ -289,4 +290,154 @@ Java_helium314_keyboard_latin_voice_tinyasr_TinyAsrNative_nativeSessionFree(
     if (session_ptr != 0L) {
         tinyasr_session_free((tinyasr_session *)(intptr_t)session_ptr);
     }
+}
+
+/* ---- Spoken Language Identification (tinylid) ---- */
+
+static uint8_t *read_file_bytes(const char *path, size_t *out_len) {
+    *out_len = 0;
+    if (!path || path[0] == '\0') return NULL;
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return NULL;
+    }
+    long sz = ftell(f);
+    /* Guard against empty or unexpectedly huge files (64 MiB max for helper models) */
+    if (sz <= 0 || sz > 64L * 1024L * 1024L) {
+        fclose(f);
+        return NULL;
+    }
+    if (fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return NULL;
+    }
+    uint8_t *buf = (uint8_t *)malloc((size_t)sz);
+    if (!buf) {
+        fclose(f);
+        return NULL;
+    }
+    size_t read_n = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+    if (read_n != (size_t)sz) {
+        free(buf);
+        return NULL;
+    }
+    *out_len = read_n;
+    return buf;
+}
+
+JNIEXPORT jlong JNICALL
+Java_helium314_keyboard_latin_voice_tinyasr_TinyAsrNative_nativeLidLoadFile(
+        JNIEnv *env, jclass clazz, jstring lid_path_j, jstring vad_path_j, jint threads) {
+    (void)clazz;
+    clear_last_err();
+    if (!lid_path_j) {
+        set_last_err("Missing tinylid model path");
+        return 0L;
+    }
+
+    const char *lid_path = (*env)->GetStringUTFChars(env, lid_path_j, NULL);
+    if (!lid_path) {
+        set_last_err("Failed to read tinylid path");
+        return 0L;
+    }
+    size_t lid_len = 0;
+    uint8_t *lid_bytes = read_file_bytes(lid_path, &lid_len);
+    (*env)->ReleaseStringUTFChars(env, lid_path_j, lid_path);
+
+    if (!lid_bytes) {
+        set_last_err("Could not read tinylid.bin");
+        return 0L;
+    }
+
+    TinylidModel *lid = tinylid_load(lid_bytes, lid_len);
+    free(lid_bytes);
+    if (!lid) {
+        set_last_err("Invalid tinylid.bin model");
+        LOGE("tinylid_load failed");
+        return 0L;
+    }
+
+    if (vad_path_j != NULL) {
+        const char *vad_path = (*env)->GetStringUTFChars(env, vad_path_j, NULL);
+        if (vad_path && vad_path[0] != '\0') {
+            size_t vad_len = 0;
+            uint8_t *vad_bytes = read_file_bytes(vad_path, &vad_len);
+            if (vad_bytes) {
+                if (tinylid_set_vad(lid, vad_bytes, vad_len) != 0) {
+                    LOGE("tinylid_set_vad warning (continuing without VAD)");
+                }
+                free(vad_bytes);
+            }
+        }
+        if (vad_path) {
+            (*env)->ReleaseStringUTFChars(env, vad_path_j, vad_path);
+        }
+    }
+
+    uint32_t effective_threads = threads > 0 ? (uint32_t)threads : 1u;
+    if (effective_threads > 4u) {
+        effective_threads = 4u;
+    }
+    tinylid_set_threads(lid, effective_threads);
+    LOGI("Loaded tinylid (%u langs) with %u thread(s)", tinylid_num_languages(lid), effective_threads);
+    return (jlong)(intptr_t)lid;
+}
+
+JNIEXPORT void JNICALL
+Java_helium314_keyboard_latin_voice_tinyasr_TinyAsrNative_nativeLidFree(
+        JNIEnv *env, jclass clazz, jlong lid_ptr) {
+    (void)env;
+    (void)clazz;
+    if (lid_ptr != 0L) {
+        tinylid_free((TinylidModel *)(intptr_t)lid_ptr);
+    }
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_helium314_keyboard_latin_voice_tinyasr_TinyAsrNative_nativeLidDetect(
+        JNIEnv *env, jclass clazz,
+        jlong lid_ptr, jfloatArray pcm_j, jint count, jstring candidates_j) {
+    (void)clazz;
+    if (lid_ptr == 0L || !pcm_j || count <= 0) {
+        return NULL;
+    }
+    jsize arr_len = (*env)->GetArrayLength(env, pcm_j);
+    if (count > arr_len) {
+        count = arr_len;
+    }
+
+    const char *candidates = candidates_j ? (*env)->GetStringUTFChars(env, candidates_j, NULL) : NULL;
+    jfloat *pcm = (*env)->GetFloatArrayElements(env, pcm_j, NULL);
+    if (!pcm) {
+        if (candidates) (*env)->ReleaseStringUTFChars(env, candidates_j, candidates);
+        return NULL;
+    }
+
+    char lang[32];
+    lang[0] = '\0';
+    float prob = 0.0f;
+    int32_t rc = tinylid_detect(
+            (const TinylidModel *)(intptr_t)lid_ptr,
+            (const float *)pcm,
+            (size_t)count,
+            candidates,
+            lang,
+            sizeof(lang),
+            &prob);
+
+    (*env)->ReleaseFloatArrayElements(env, pcm_j, pcm, JNI_ABORT);
+    if (candidates) {
+        (*env)->ReleaseStringUTFChars(env, candidates_j, candidates);
+    }
+
+    if (rc != 1 || lang[0] == '\0') {
+        return NULL;
+    }
+
+    char result[64];
+    snprintf(result, sizeof(result), "%s:%.4f", lang, prob);
+    return utf8_to_jbytearray(env, result);
 }

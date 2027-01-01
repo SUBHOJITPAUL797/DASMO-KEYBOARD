@@ -106,7 +106,10 @@ fun PreferencesScreen(
             Settings.PREF_CLIPBOARD_FILES_SIZE_LIMIT else null,
         R.string.settings_category_voice_input,
         Settings.PREF_VOICE_ENGINE,
+        Settings.PREF_TINYASR_VOICE_LANG,
         SettingsWithoutKey.TINYASR_MODEL,
+        SettingsWithoutKey.TINYASR_MODEL_EN,
+        SettingsWithoutKey.TINYASR_MODEL_HI,
     )
     SearchSettingsScreen(
         onClickBack = onClickBack,
@@ -270,108 +273,140 @@ fun createPreferencesSettings(context: Context) = listOf(
             Defaults.PREF_VOICE_ENGINE
         )
     },
+    Setting(context, Settings.PREF_TINYASR_VOICE_LANG, R.string.tinyasr_voice_lang_title) {
+        ListPreference(
+            it,
+            listOf(
+                stringResource(R.string.tinyasr_voice_lang_auto) to "auto",
+                stringResource(R.string.tinyasr_voice_lang_bn) to TinyAsrModelManager.CODE_BN,
+                stringResource(R.string.tinyasr_voice_lang_en) to TinyAsrModelManager.CODE_EN,
+                stringResource(R.string.tinyasr_voice_lang_hi) to TinyAsrModelManager.CODE_HI
+            ),
+            Defaults.PREF_TINYASR_VOICE_LANG
+        )
+    },
     Setting(context, SettingsWithoutKey.TINYASR_MODEL, R.string.tinyasr_model_title) { setting ->
-        val ctx = LocalContext.current
-        val scope = rememberCoroutineScope()
-        var refreshTick by remember { mutableIntStateOf(0) }
-        val isReady = remember(refreshTick) { TinyAsrModelManager.isModelReady(ctx) }
-        val installedBytes = remember(refreshTick) { TinyAsrModelManager.getTotalInstalledSizeBytes(ctx) }
-        val description = when {
-            !TinyAsrNative.isLibraryLoaded -> stringResource(R.string.tinyasr_model_summary_unavailable)
-            isReady -> stringResource(R.string.tinyasr_model_summary_installed, AppUpdateManager.formatFileSize(installedBytes))
-            else -> stringResource(R.string.tinyasr_model_summary_missing)
-        }
-        Preference(
-            name = setting.title,
-            description = description,
-            onClick = {
-                val activity = ctx.getActivity() ?: return@Preference
-                if (!TinyAsrNative.isLibraryLoaded) {
-                    Toast.makeText(ctx, R.string.tinyasr_model_summary_unavailable, Toast.LENGTH_SHORT).show()
-                    return@Preference
+        TinyAsrPackPreference(setting, TinyAsrModelManager.CODE_BN, "Bengali", "~36.7 MB")
+    },
+    Setting(context, SettingsWithoutKey.TINYASR_MODEL_EN, R.string.tinyasr_model_en_title) { setting ->
+        TinyAsrPackPreference(setting, TinyAsrModelManager.CODE_EN, "English", "~32 MB")
+    },
+    Setting(context, SettingsWithoutKey.TINYASR_MODEL_HI, R.string.tinyasr_model_hi_title) { setting ->
+        TinyAsrPackPreference(setting, TinyAsrModelManager.CODE_HI, "Hindi", "~30 MB")
+    },
+)
+
+@Composable
+private fun TinyAsrPackPreference(
+    setting: Setting,
+    langCode: String,
+    langLabel: String,
+    approxSize: String
+) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var refreshTick by remember { mutableIntStateOf(0) }
+    val isReady = remember(refreshTick, langCode) { TinyAsrModelManager.isLanguageReady(ctx, langCode) }
+    val installedBytes = remember(refreshTick, langCode) { TinyAsrModelManager.getLanguageFileSizeBytes(ctx, langCode) }
+    val description = when {
+        !TinyAsrNative.isLibraryLoaded -> stringResource(R.string.tinyasr_model_summary_unavailable)
+        isReady -> stringResource(R.string.tinyasr_pack_summary_installed, AppUpdateManager.formatFileSize(installedBytes))
+        else -> stringResource(R.string.tinyasr_pack_summary_missing, approxSize)
+    }
+    Preference(
+        name = setting.title,
+        description = description,
+        onClick = {
+            val activity = ctx.getActivity() ?: return@Preference
+            if (!TinyAsrNative.isLibraryLoaded) {
+                Toast.makeText(ctx, R.string.tinyasr_model_summary_unavailable, Toast.LENGTH_SHORT).show()
+                return@Preference
+            }
+            if (isReady) {
+                val sizeText = AppUpdateManager.formatFileSize(installedBytes)
+                AlertDialog.Builder(activity)
+                    .setTitle(activity.getString(R.string.tinyasr_pack_delete_title, langLabel))
+                    .setMessage(activity.getString(R.string.tinyasr_pack_delete_msg, langLabel, sizeText))
+                    .setPositiveButton(R.string.tinyasr_delete_button) { _, _ ->
+                        TinyAsrModelManager.deleteLanguageModel(ctx, langCode)
+                        refreshTick++
+                    }
+                    .setNegativeButton(android.R.string.cancel, null)
+                    .show()
+            } else {
+                val pad = (20 * activity.resources.displayMetrics.density).toInt()
+                val container = LinearLayout(activity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(pad, pad, pad, pad)
                 }
-                if (isReady) {
-                    val sizeText = AppUpdateManager.formatFileSize(installedBytes)
-                    AlertDialog.Builder(activity)
-                        .setTitle(R.string.tinyasr_delete_dialog_title)
-                        .setMessage(activity.getString(R.string.tinyasr_delete_dialog_msg, sizeText))
-                        .setPositiveButton(R.string.tinyasr_delete_button) { _, _ ->
-                            TinyAsrModelManager.deleteModels(ctx)
-                            refreshTick++
-                        }
-                        .setNegativeButton(android.R.string.cancel, null)
-                        .show()
-                } else {
-                    val pad = (20 * activity.resources.displayMetrics.density).toInt()
-                    val container = LinearLayout(activity).apply {
-                        orientation = LinearLayout.VERTICAL
-                        setPadding(pad, pad, pad, pad)
-                    }
-                    val statusText = TextView(activity).apply {
-                        text = activity.getString(R.string.tinyasr_downloading_status, "TinyASR", 0)
-                        textSize = 14f
-                        setPadding(0, 0, 0, (8 * activity.resources.displayMetrics.density).toInt())
-                    }
-                    val progressBar = ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal).apply {
-                        isIndeterminate = false
-                        max = 100
-                        progress = 0
-                    }
-                    val sizeText = TextView(activity).apply {
-                        text = ""
-                        textSize = 12f
-                        setPadding(0, (6 * activity.resources.displayMetrics.density).toInt(), 0, 0)
-                    }
-                    container.addView(statusText)
-                    container.addView(progressBar)
-                    container.addView(sizeText)
+                val statusText = TextView(activity).apply {
+                    text = activity.getString(R.string.tinyasr_downloading_status, langLabel, 0)
+                    textSize = 14f
+                    setPadding(0, 0, 0, (8 * activity.resources.displayMetrics.density).toInt())
+                }
+                val progressBar = ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal).apply {
+                    isIndeterminate = false
+                    max = 100
+                    progress = 0
+                }
+                val sizeText = TextView(activity).apply {
+                    text = ""
+                    textSize = 12f
+                    setPadding(0, (6 * activity.resources.displayMetrics.density).toInt(), 0, 0)
+                }
+                container.addView(statusText)
+                container.addView(progressBar)
+                container.addView(sizeText)
 
-                    var downloadJob: Job? = null
-                    val dialog = AlertDialog.Builder(activity)
-                        .setTitle(R.string.tinyasr_download_dialog_title)
-                        .setView(container)
-                        .setCancelable(false)
-                        .setNegativeButton(android.R.string.cancel) { d, _ ->
-                            downloadJob?.cancel()
-                            d.dismiss()
-                        }
-                        .create()
-                    dialog.show()
+                var downloadJob: Job? = null
+                val dialog = AlertDialog.Builder(activity)
+                    .setTitle(activity.getString(R.string.tinyasr_download_dialog_title))
+                    .setView(container)
+                    .setCancelable(false)
+                    .setNegativeButton(android.R.string.cancel) { d, _ ->
+                        downloadJob?.cancel()
+                        d.dismiss()
+                    }
+                    .create()
+                dialog.show()
 
-                    val downloadScope = (activity as? LifecycleOwner)?.lifecycleScope ?: scope
-                    downloadJob = downloadScope.launch {
-                        val result = TinyAsrModelManager.downloadModels(activity) { progress ->
-                            if (!activity.isFinishing && !activity.isDestroyed) {
-                                progressBar.progress = progress.percent
-                                statusText.text = activity.getString(
-                                    R.string.tinyasr_downloading_status,
-                                    progress.stageLabel,
-                                    progress.percent
-                                )
-                                sizeText.text = "${AppUpdateManager.formatFileSize(progress.bytesRead)} / ${AppUpdateManager.formatFileSize(progress.totalBytes)}"
-                            }
-                        }
+                val downloadScope = (activity as? LifecycleOwner)?.lifecycleScope ?: scope
+                downloadJob = downloadScope.launch {
+                    val result = TinyAsrModelManager.downloadLanguagePack(activity, langCode, includeLid = true) { progress ->
                         if (!activity.isFinishing && !activity.isDestroyed) {
-                            try { dialog.dismiss() } catch (_: Exception) {}
+                            progressBar.progress = progress.percent
+                            statusText.text = activity.getString(
+                                R.string.tinyasr_downloading_status,
+                                progress.stageLabel,
+                                progress.percent
+                            )
+                            sizeText.text = "${AppUpdateManager.formatFileSize(progress.bytesRead)} / ${AppUpdateManager.formatFileSize(progress.totalBytes)}"
                         }
-                        result.onSuccess {
-                            refreshTick++
-                            Toast.makeText(activity, R.string.tinyasr_download_complete, Toast.LENGTH_SHORT).show()
-                        }.onFailure { err ->
-                            if (err !is CancellationException && !activity.isFinishing && !activity.isDestroyed) {
-                                AlertDialog.Builder(activity)
-                                    .setTitle(R.string.tinyasr_download_dialog_title)
-                                    .setMessage(activity.getString(R.string.tinyasr_download_failed, err.localizedMessage ?: "Unknown error"))
-                                    .setPositiveButton(android.R.string.ok, null)
-                                    .show()
-                            }
+                    }
+                    if (!activity.isFinishing && !activity.isDestroyed) {
+                        try { dialog.dismiss() } catch (_: Exception) {}
+                    }
+                    result.onSuccess {
+                        refreshTick++
+                        Toast.makeText(
+                            activity,
+                            activity.getString(R.string.tinyasr_pack_download_complete, langLabel),
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }.onFailure { err ->
+                        if (err !is CancellationException && !activity.isFinishing && !activity.isDestroyed) {
+                            AlertDialog.Builder(activity)
+                                .setTitle(R.string.tinyasr_download_dialog_title)
+                                .setMessage(activity.getString(R.string.tinyasr_download_failed, err.localizedMessage ?: "Unknown error"))
+                                .setPositiveButton(android.R.string.ok, null)
+                                .show()
                         }
                     }
                 }
             }
-        )
-    },
-)
+        }
+    )
+}
 
 private val localesWithLocalizedNumberRow = listOf("ar", "bn", "ckb", "fa", "gu", "hi", "kn", "mr", "ne", "th", "ur")
 

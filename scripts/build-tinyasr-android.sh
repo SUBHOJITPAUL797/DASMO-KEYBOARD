@@ -41,6 +41,7 @@ REQUESTED_ABIS="${TINYASR_ABIS:-arm64-v8a armeabi-v7a x86 x86_64}"
 
 mkdir -p "${OUT_BASE}/include"
 cp -f "${WORK_DIR}/include/tinyasr.h" "${OUT_BASE}/include/tinyasr.h"
+cp -f "${WORK_DIR}/include/tinylid.h" "${OUT_BASE}/include/tinylid.h"
 cp -f "${WORK_DIR}/LICENSE" "${OUT_BASE}/LICENSE"
 
 # tinyasr's ARMv7 inline asm kernels require NEON (default on modern NDK armeabi-v7a)

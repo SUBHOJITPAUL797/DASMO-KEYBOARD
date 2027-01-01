@@ -24,8 +24,10 @@ import kotlin.math.sqrt
 
 /**
  * On-device streaming speech-to-text powered by Telegram's TinyASR (`libtinyasr_jni.so`).
- * Captures 16 kHz mono PCM via AudioRecord, runs live streaming + second-pass inference
- * on a dedicated big-core-pinned worker thread, and reports callbacks on the main thread.
+ * Supports Bengali (`bn`), English (`en`), Hindi (`hi`), and `"auto"` spoken language detection
+ * via `tinylid` across whichever language packs are installed on the device.
+ *
+ * Keeps at most one ASR model loaded in RAM (~120 MiB) at a time.
  */
 class TinyAsrSpeechRecognizer(
     private val context: Context,
@@ -36,8 +38,16 @@ class TinyAsrSpeechRecognizer(
         Thread(runnable, "TinyAsrWorker").apply { priority = Thread.NORM_PRIORITY + 1 }
     }
 
+    var onLanguageDetected: ((String) -> Unit)? = null
+
     @Volatile
     private var modelsPtr: Long = 0L
+
+    @Volatile
+    private var loadedModelLang: String? = null
+
+    @Volatile
+    private var lidPtr: Long = 0L
 
     @Volatile
     private var threadPinned: Boolean = false
@@ -46,7 +56,8 @@ class TinyAsrSpeechRecognizer(
     private var pinnedBigCores: Int = 0
 
     @Volatile
-    private var audioThread: Thread? = null
+    var lastDetectedLanguage: String = TinyAsrModelManager.CODE_BN
+        private set
 
     private val isRecording = AtomicBoolean(false)
     private val isCancelled = AtomicBoolean(false)
@@ -58,7 +69,11 @@ class TinyAsrSpeechRecognizer(
     var isListening: Boolean = false
         private set
 
-    fun startListening(languageCode: String = "bn") {
+    /**
+     * Starts offline dictation.
+     * Pass `"auto"` to auto-detect among all installed packs via `tinylid`, or a specific code (`"bn"`, `"en"`, `"hi"`).
+     */
+    fun startListening(languageCode: String = "auto") {
         if (isDestroyed.get()) return
         if (!TinyAsrNative.isLibraryLoaded) {
             postError(0, context.getString(R.string.tinyasr_error_unavailable))
@@ -71,7 +86,22 @@ class TinyAsrSpeechRecognizer(
             return
         }
 
-        // Stop any prior recording cleanly (discarding previous unfinished audio)
+        val installed = TinyAsrModelManager.getInstalledLanguages(context)
+        if (installed.isEmpty()) {
+            postError(0, context.getString(R.string.tinyasr_model_missing))
+            return
+        }
+
+        val useAutoDetect = languageCode.equals("auto", ignoreCase = true) &&
+            installed.size >= 2 &&
+            TinyAsrModelManager.isLidReady(context)
+
+        val initialLang = when {
+            !languageCode.equals("auto", ignoreCase = true) && languageCode in installed -> languageCode
+            lastDetectedLanguage in installed -> lastDetectedLanguage
+            else -> installed.first()
+        }
+
         cancelInternal(notifyStopped = false)
 
         val mySessionId = sessionCounter.incrementAndGet()
@@ -98,70 +128,134 @@ class TinyAsrSpeechRecognizer(
                 Log.i(TAG, "TinyASR worker thread pinned to $bigCores big core(s)")
             }
 
-            if (!ensureModelLoaded(mySessionId)) {
-                isRecording.set(false)
-                if (activeSessionId.get() == mySessionId) {
-                    isListening = false
-                }
-                return@execute
+            if (useAutoDetect) {
+                ensureLidLoaded(initialLang)
             }
 
-            val currentModels = modelsPtr
-            if (currentModels == 0L || activeSessionId.get() != mySessionId) {
-                return@execute
-            }
-
-            val sessionPtr = TinyAsrNative.nativeSessionNew(currentModels, languageCode, 0, 0)
-            if (sessionPtr == 0L) {
-                val err = TinyAsrNative.lastError()
-                Log.e(TAG, "nativeSessionNew($languageCode) failed: $err")
-                isRecording.set(false)
-                if (activeSessionId.get() == mySessionId) {
-                    isListening = false
-                    postError(mySessionId, context.getString(R.string.tinyasr_error_init, err.ifBlank { "session" }))
-                }
-                return@execute
-            }
-
-            val parser = TinyAsrEventParser()
+            var currentLang = initialLang
+            var lidLocked = !useAutoDetect || lidPtr == 0L
+            val candidatesCsv = installed.joinToString(",")
+            val bufferedChunks = if (!lidLocked) ArrayList<FloatArray>(80) else null
+            var bufferedSamples = 0
+            var nextLidCheckSample = LID_CHECK_1_SAMPLES
             var speechSignaled = false
             var lastPreview = ""
+            var sessionPtr = 0L
+            var parser = TinyAsrEventParser()
+
+            // Start microphone immediately so early syllables are captured while model/LID warms up
+            val captureThread = Thread({
+                runAudioCaptureLoop(mySessionId, audioQueue)
+            }, "TinyAsrAudio")
+            captureThread.start()
+
+            fun openSessionFor(lang: String): Long {
+                if (!ensureModelLoaded(mySessionId, lang)) return 0L
+                val ptr = TinyAsrNative.nativeSessionNew(modelsPtr, lang, 0, 0)
+                if (ptr == 0L) {
+                    val err = TinyAsrNative.lastError()
+                    Log.e(TAG, "nativeSessionNew($lang) failed: $err")
+                    postError(mySessionId, context.getString(R.string.tinyasr_error_init, err.ifBlank { "session" }))
+                }
+                return ptr
+            }
+
+            fun notifyLang(lang: String) {
+                lastDetectedLanguage = lang
+                mainHandler.post {
+                    if (activeSessionId.get() == mySessionId && !isCancelled.get()) {
+                        onLanguageDetected?.invoke(lang)
+                    }
+                }
+            }
 
             try {
-                // Launch microphone capture on its own thread so re-decodes never drop samples
-                val captureThread = Thread({
-                    runAudioCaptureLoop(mySessionId, audioQueue)
-                }, "TinyAsrAudio")
-                audioThread = captureThread
-                captureThread.start()
+                // If not auto-detecting, open the model/session immediately
+                if (lidLocked) {
+                    notifyLang(currentLang)
+                    sessionPtr = openSessionFor(currentLang)
+                    if (sessionPtr == 0L) {
+                        isRecording.set(false)
+                        if (activeSessionId.get() == mySessionId) isListening = false
+                        return@execute
+                    }
+                }
 
                 while (activeSessionId.get() == mySessionId && !isCancelled.get()) {
                     val chunk = audioQueue.poll(100, TimeUnit.MILLISECONDS) ?: continue
-                    if (chunk === END_OF_AUDIO) {
-                        break
-                    }
+                    if (chunk === END_OF_AUDIO) break
                     if (chunk.isEmpty()) continue
 
-                    if (!speechSignaled) {
-                        val rms = computeRms(chunk)
-                        if (rms > SPEECH_RMS_THRESHOLD) {
-                            speechSignaled = true
-                            mainHandler.post {
-                                if (activeSessionId.get() == mySessionId && isListening) {
-                                    listener.onBeginningOfSpeech()
-                                }
+                    if (!speechSignaled && computeRms(chunk) > SPEECH_RMS_THRESHOLD) {
+                        speechSignaled = true
+                        mainHandler.post {
+                            if (activeSessionId.get() == mySessionId && isListening) {
+                                listener.onBeginningOfSpeech()
                             }
                         }
                     }
 
+                    if (!lidLocked && bufferedChunks != null) {
+                        // Buffer audio for tinylid until confident (max ~20 s retained)
+                        if (bufferedSamples < MAX_LID_BUFFER_SAMPLES) {
+                            bufferedChunks.add(chunk)
+                            bufferedSamples += chunk.size
+                        }
+
+                        if (bufferedSamples >= nextLidCheckSample) {
+                            val combined = flattenChunks(bufferedChunks, bufferedSamples)
+                            val detected = TinyAsrNative.lidDetect(lidPtr, combined, combined.size, candidatesCsv)
+                            val seconds = bufferedSamples.toFloat() / SAMPLE_RATE_HZ.toFloat()
+                            val minProb = TinyAsrModelManager.minLidProbabilityForDuration(seconds, isFinal = false)
+
+                            if (detected != null && detected.second >= minProb && detected.first in installed) {
+                                currentLang = detected.first
+                                lidLocked = true
+                                Log.i(TAG, "tinylid locked '$currentLang' (p=${detected.second}, ${seconds}s)")
+                                notifyLang(currentLang)
+                                sessionPtr = openSessionFor(currentLang)
+                                if (sessionPtr == 0L) {
+                                    isRecording.set(false)
+                                    if (activeSessionId.get() == mySessionId) isListening = false
+                                    return@execute
+                                }
+                                // Replay all buffered audio so zero syllables are lost
+                                for (bChunk in bufferedChunks) {
+                                    if (activeSessionId.get() != mySessionId || isCancelled.get()) break
+                                    val json = TinyAsrNative.sessionPushJson(sessionPtr, bChunk, bChunk.size)
+                                    parser.applyEvents(json)
+                                }
+                                bufferedChunks.clear()
+                                val preview = parser.previewText
+                                if (preview.isNotBlank()) {
+                                    lastPreview = preview
+                                    mainHandler.post {
+                                        if (activeSessionId.get() == mySessionId && !isCancelled.get()) {
+                                            listener.onPartialResult(formatPreview(currentLang, preview))
+                                        }
+                                    }
+                                }
+                            } else {
+                                nextLidCheckSample = when {
+                                    nextLidCheckSample < LID_CHECK_2_SAMPLES -> LID_CHECK_2_SAMPLES
+                                    nextLidCheckSample < LID_CHECK_3_SAMPLES -> LID_CHECK_3_SAMPLES
+                                    else -> LID_CHECK_3_SAMPLES + SAMPLE_RATE_HZ * 5
+                                }
+                            }
+                        }
+                        continue
+                    }
+
+                    // Normal live streaming into the locked session
                     val json = TinyAsrNative.sessionPushJson(sessionPtr, chunk, chunk.size)
                     if (parser.applyEvents(json)) {
                         val preview = parser.previewText
                         if (preview.isNotBlank() && preview != lastPreview) {
                             lastPreview = preview
+                            val display = if (useAutoDetect) formatPreview(currentLang, preview) else preview
                             mainHandler.post {
                                 if (activeSessionId.get() == mySessionId && !isCancelled.get()) {
-                                    listener.onPartialResult(preview)
+                                    listener.onPartialResult(display)
                                 }
                             }
                         }
@@ -169,22 +263,67 @@ class TinyAsrSpeechRecognizer(
                 }
 
                 if (activeSessionId.get() == mySessionId && !isCancelled.get()) {
-                    // Flush remaining buffered chunks before calling finish
+                    // Drain any remaining queued audio
                     while (true) {
                         val remaining = audioQueue.poll() ?: break
                         if (remaining === END_OF_AUDIO || remaining.isEmpty()) continue
-                        val json = TinyAsrNative.sessionPushJson(sessionPtr, remaining, remaining.size)
-                        parser.applyEvents(json)
+                        if (!lidLocked && bufferedChunks != null) {
+                            if (bufferedSamples < MAX_LID_BUFFER_SAMPLES) {
+                                bufferedChunks.add(remaining)
+                                bufferedSamples += remaining.size
+                            }
+                        } else if (sessionPtr != 0L) {
+                            val json = TinyAsrNative.sessionPushJson(sessionPtr, remaining, remaining.size)
+                            parser.applyEvents(json)
+                        }
                     }
 
-                    val finalJson = TinyAsrNative.sessionFinishJson(sessionPtr)
-                    parser.applyEvents(finalJson)
-                    val transcript = parser.finalText.trim()
+                    // Short utterance ended before live lock: run final tinylid pass now
+                    if (!lidLocked && bufferedChunks != null && bufferedSamples > 0) {
+                        val combined = flattenChunks(bufferedChunks, bufferedSamples)
+                        val detected = TinyAsrNative.lidDetect(lidPtr, combined, combined.size, candidatesCsv)
+                        val minFinalProb = TinyAsrModelManager.minLidProbabilityForDuration(
+                            bufferedSamples.toFloat() / SAMPLE_RATE_HZ.toFloat(),
+                            isFinal = true
+                        )
+                        currentLang = if (detected != null && detected.second >= minFinalProb && detected.first in installed) {
+                            Log.i(TAG, "tinylid final pick '${detected.first}' (p=${detected.second})")
+                            detected.first
+                        } else {
+                            Log.i(TAG, "tinylid unsure (${detected?.first}:${detected?.second}); keeping fallback '$initialLang'")
+                            initialLang
+                        }
+                        notifyLang(currentLang)
+                        sessionPtr = openSessionFor(currentLang)
+                        if (sessionPtr != 0L) {
+                            parser = TinyAsrEventParser()
+                            for (bChunk in bufferedChunks) {
+                                if (activeSessionId.get() != mySessionId || isCancelled.get()) break
+                                val json = TinyAsrNative.sessionPushJson(sessionPtr, bChunk, bChunk.size)
+                                parser.applyEvents(json)
+                            }
+                        }
+                        bufferedChunks.clear()
+                    }
 
-                    mainHandler.post {
-                        if (activeSessionId.get() == mySessionId && !isCancelled.get()) {
-                            isListening = false
-                            listener.onFinalResult(transcript)
+                    if (sessionPtr != 0L) {
+                        val finalJson = TinyAsrNative.sessionFinishJson(sessionPtr)
+                        parser.applyEvents(finalJson)
+                        val transcript = parser.finalText.trim()
+                        val finalLang = currentLang
+                        mainHandler.post {
+                            if (activeSessionId.get() == mySessionId && !isCancelled.get()) {
+                                isListening = false
+                                onLanguageDetected?.invoke(finalLang)
+                                listener.onFinalResult(transcript)
+                            }
+                        }
+                    } else {
+                        mainHandler.post {
+                            if (activeSessionId.get() == mySessionId && !isCancelled.get()) {
+                                isListening = false
+                                listener.onFinalResult("")
+                            }
                         }
                     }
                 }
@@ -196,24 +335,18 @@ class TinyAsrSpeechRecognizer(
                 }
             } finally {
                 isRecording.set(false)
-                audioThread = null
-                TinyAsrNative.nativeSessionFree(sessionPtr)
+                if (sessionPtr != 0L) {
+                    TinyAsrNative.nativeSessionFree(sessionPtr)
+                }
             }
         }
     }
 
-    /**
-     * Stops capturing microphone audio and triggers TinyASR's final second-pass decode,
-     * which emits [SpeechRecognitionManager.Callback.onFinalResult].
-     */
     fun stopListening() {
         isListening = false
         isRecording.set(false)
     }
 
-    /**
-     * Immediately aborts the current recognition session without emitting a final result.
-     */
     fun cancel() {
         cancelInternal(notifyStopped = true)
     }
@@ -231,12 +364,7 @@ class TinyAsrSpeechRecognizer(
     fun releaseModel() {
         if (isDestroyed.get()) return
         workerExecutor.execute {
-            val ptr = modelsPtr
-            if (ptr != 0L) {
-                modelsPtr = 0L
-                TinyAsrNative.nativeFree(ptr)
-                Log.i(TAG, "Released TinyASR native models from memory")
-            }
+            freeNativeModels()
         }
     }
 
@@ -244,19 +372,57 @@ class TinyAsrSpeechRecognizer(
         if (isDestroyed.getAndSet(true)) return
         cancelInternal(notifyStopped = false)
         workerExecutor.execute {
-            val ptr = modelsPtr
-            if (ptr != 0L) {
-                modelsPtr = 0L
-                TinyAsrNative.nativeFree(ptr)
-            }
+            freeNativeModels()
         }
         workerExecutor.shutdown()
     }
 
-    private fun ensureModelLoaded(mySessionId: Long): Boolean {
-        if (modelsPtr != 0L) return true
-        val paths = TinyAsrModelManager.getModelPaths(context)
-        if (paths == null || !TinyAsrModelManager.isModelReady(context)) {
+    private fun freeNativeModels() {
+        val mPtr = modelsPtr
+        if (mPtr != 0L) {
+            modelsPtr = 0L
+            loadedModelLang = null
+            TinyAsrNative.nativeFree(mPtr)
+            Log.i(TAG, "Released TinyASR native ASR model")
+        }
+        val lPtr = lidPtr
+        if (lPtr != 0L) {
+            lidPtr = 0L
+            TinyAsrNative.nativeLidFree(lPtr)
+            Log.i(TAG, "Released tinylid model")
+        }
+    }
+
+    private fun ensureLidLoaded(fallbackLang: String) {
+        if (lidPtr != 0L) return
+        val lidFile = TinyAsrModelManager.getLidFile(context) ?: return
+        val vadFile = TinyAsrModelManager.getModelPaths(context, fallbackLang)?.vadFile
+        val threads = if (pinnedBigCores > 0) pinnedBigCores.coerceIn(1, 4) else 2
+        val loaded = TinyAsrNative.nativeLidLoadFile(
+            lidFile.absolutePath,
+            vadFile?.absolutePath,
+            threads
+        )
+        if (loaded == 0L) {
+            Log.w(TAG, "Failed to load tinylid.bin: ${TinyAsrNative.lastError()}")
+        } else {
+            lidPtr = loaded
+        }
+    }
+
+    private fun ensureModelLoaded(mySessionId: Long, langCode: String): Boolean {
+        if (modelsPtr != 0L && loadedModelLang == langCode) return true
+
+        // Keep only 1 ASR model in memory at a time (~120 MiB)
+        if (modelsPtr != 0L) {
+            val oldPtr = modelsPtr
+            modelsPtr = 0L
+            loadedModelLang = null
+            TinyAsrNative.nativeFree(oldPtr)
+        }
+
+        val paths = TinyAsrModelManager.getModelPaths(context, langCode)
+        if (paths == null || !TinyAsrModelManager.isLanguageReady(context, langCode)) {
             postError(mySessionId, context.getString(R.string.tinyasr_model_missing))
             return false
         }
@@ -268,7 +434,6 @@ class TinyAsrSpeechRecognizer(
         }
 
         val threads = if (pinnedBigCores > 0) pinnedBigCores.coerceIn(1, 4) else 2
-
         val loaded = TinyAsrNative.nativeLoadFile(
             paths.asrFile.absolutePath,
             paths.vadFile.absolutePath,
@@ -277,13 +442,14 @@ class TinyAsrSpeechRecognizer(
         )
         if (loaded == 0L) {
             val err = TinyAsrNative.lastError()
-            Log.e(TAG, "Corrupt or incompatible TinyASR model, deleting for re-download: $err")
-            TinyAsrModelManager.deleteModels(context)
+            Log.e(TAG, "Corrupt or incompatible TinyASR model for '$langCode', removing: $err")
+            TinyAsrModelManager.deleteLanguageModel(context, langCode)
             postError(mySessionId, context.getString(R.string.tinyasr_error_corrupt))
             return false
         }
 
         modelsPtr = loaded
+        loadedModelLang = langCode
         return true
     }
 
@@ -406,6 +572,23 @@ class TinyAsrSpeechRecognizer(
         return null
     }
 
+    private fun flattenChunks(chunks: List<FloatArray>, totalSamples: Int): FloatArray {
+        val out = FloatArray(totalSamples)
+        var offset = 0
+        for (c in chunks) {
+            val copyLen = minOf(c.size, totalSamples - offset)
+            if (copyLen <= 0) break
+            System.arraycopy(c, 0, out, offset, copyLen)
+            offset += copyLen
+        }
+        return out
+    }
+
+    private fun formatPreview(langCode: String, text: String): String {
+        val tag = langCode.uppercase()
+        return "[$tag] $text"
+    }
+
     private fun computeRms(pcm: FloatArray): Float {
         var sumSq = 0.0
         for (v in pcm) sumSq += (v * v).toDouble()
@@ -425,8 +608,12 @@ class TinyAsrSpeechRecognizer(
         private const val SAMPLE_RATE_HZ = 16_000
         private const val CHUNK_SAMPLES = 1_600 // 100 ms per chunk at 16 kHz
         private const val MAX_QUEUED_CHUNKS = 400 // Up to 40 s queued safely
-        private const val MAX_RECORDING_MS = 60_000L // Safety limit: 60 s per dictation
+        private const val MAX_RECORDING_MS = 60_000L
         private const val SPEECH_RMS_THRESHOLD = 0.015f
+        private const val LID_CHECK_1_SAMPLES = SAMPLE_RATE_HZ * 3 / 2 // 1.5 s
+        private const val LID_CHECK_2_SAMPLES = SAMPLE_RATE_HZ * 3     // 3.0 s
+        private const val LID_CHECK_3_SAMPLES = SAMPLE_RATE_HZ * 6     // 6.0 s
+        private const val MAX_LID_BUFFER_SAMPLES = SAMPLE_RATE_HZ * 20 // cap at 20 s
         private val END_OF_AUDIO = FloatArray(0)
     }
 }

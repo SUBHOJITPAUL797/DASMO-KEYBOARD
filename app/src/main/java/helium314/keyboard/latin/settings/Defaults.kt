@@ -62,6 +62,7 @@ object Defaults {
     const val PREF_INLINE_EMOJI_SEARCH = true
     const val PREF_SHOW_EMOJI_DESCRIPTIONS = true
     const val PREF_VOICE_ENGINE = "tinyasr"
+    const val PREF_TINYASR_VOICE_LANG = "auto"
     @JvmField
     var PREF_POPUP_ON = true
     const val PREF_AUTO_CORRECTION = true

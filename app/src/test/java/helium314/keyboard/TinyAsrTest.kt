@@ -21,7 +21,36 @@ class TinyAsrTest {
         assertEquals("tinyasr", VoiceTranslateManager.ENGINE_TINYASR)
         assertEquals("google", VoiceTranslateManager.ENGINE_GOOGLE)
         assertEquals(VoiceTranslateManager.ENGINE_TINYASR, Defaults.PREF_VOICE_ENGINE)
+        assertEquals("auto", Defaults.PREF_TINYASR_VOICE_LANG)
         assertEquals(10, TinyAsrNative.versionOrDefault())
+        assertEquals(listOf("bn", "en", "hi"), TinyAsrModelManager.SUPPORTED_LANGUAGES)
+    }
+
+    @Test
+    fun testLidConfidenceThresholds() {
+        assertEquals(0.85f, TinyAsrModelManager.minLidProbabilityForDuration(1.0f, isFinal = false), 0.001f)
+        assertEquals(0.75f, TinyAsrModelManager.minLidProbabilityForDuration(2.5f, isFinal = false), 0.001f)
+        assertEquals(0.60f, TinyAsrModelManager.minLidProbabilityForDuration(6.0f, isFinal = false), 0.001f)
+        assertEquals(0.40f, TinyAsrModelManager.minLidProbabilityForDuration(0.8f, isFinal = true), 0.001f)
+    }
+
+    @Test
+    fun testResolveModelsJsonResolvesMultilingualPacksAndLid() {
+        val sampleJson = """
+            [
+              { "languages": ["tinylid"], "model": "https://example.com/tinylid.bin.gz", "version": 10 },
+              { "languages": ["tinypar"], "model": "https://example.com/tinypar.tpar.gz", "version": 10 },
+              { "languages": ["silero-vad"], "model": "https://example.com/vad.onnx.gz", "version": 10 },
+              { "languages": ["en", "ru", "uk"], "model": "https://example.com/en-ru-uk.tzf.gz", "version": 10 },
+              { "languages": ["hi", "hi-Deva", "mr", "ur"], "model": "https://example.com/hi-mr-ur.tzf.gz", "version": 10 },
+              { "languages": ["bn"], "model": "https://example.com/bn.tzf.gz", "version": 10 }
+            ]
+        """.trimIndent()
+        val resolved = TinyAsrModelManager.resolveModelsJson(sampleJson, maxVersion = 10)
+        assertEquals("https://example.com/bn.tzf.gz", resolved["bn"]?.url)
+        assertEquals("https://example.com/en-ru-uk.tzf.gz", resolved["en"]?.url)
+        assertEquals("https://example.com/hi-mr-ur.tzf.gz", resolved["hi"]?.url)
+        assertEquals("https://example.com/tinylid.bin.gz", resolved["tinylid"]?.url)
     }
 
     @Test
